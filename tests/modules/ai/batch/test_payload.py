@@ -206,6 +206,28 @@ def test_recognize_does_not_infer_people_counts_without_supported_same_frame_vie
     assert result.value.display_tags(Listening(sounds=[])) == ["仅肢体出镜"]
 
 
+@pytest.mark.parametrize(
+    ("tags", "view", "expected"),
+    [
+        (["仅肢体出镜", "有1人出镜"], "upper_body", ["仅肢体出镜"]),
+        (["肢体出镜"], "upper_body", ["仅肢体出镜"]),
+        ([], "upper_body", ["1人出镜"]),
+        (["仅肢体出镜"], "face", ["人脸出镜", "1人出镜"]),
+        (["仅肢体出镜"], "head", ["1人出镜"]),
+        (["仅肢体出镜"], "back_view", ["1人出镜"]),
+    ],
+)
+def test_recognize_does_not_turn_contradictory_upper_body_evidence_into_a_count(
+    tags, view, expected
+):
+    people = json.dumps({"frame_index": 0, "views": [{"frame_index": 0, "view": view}]})
+    result = recognize(json.dumps({"tags": tags, "people": people, "summary": "video"}))
+    filter_frame_evidence(result.value, 6)
+
+    assert result.value.display_tags(Listening(sounds=[])) == expected
+    assert bool(result.value.people.views) == (expected != ["仅肢体出镜"])
+
+
 def test_recognize_salvages_a_single_product_and_omits_the_size_without_a_value():
     result = recognize(
         {

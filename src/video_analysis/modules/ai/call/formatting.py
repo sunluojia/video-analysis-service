@@ -1,7 +1,7 @@
 import json
 from collections.abc import Sequence
 
-from video_analysis.modules.analysis.job.results import PeopleInFrame, Recognition
+from video_analysis.modules.analysis.job.results import Recognition
 from video_analysis.modules.scheduling.execution.ports import VideoMaterial
 
 
@@ -16,13 +16,7 @@ def recognition_prompt(material: VideoMaterial, frame_count: int) -> str:
 
 
 def filter_frame_evidence(recognition: Recognition, frame_count: int) -> None:
-    people = recognition.people
-    if (
-        people
-        and people.views
-        and not (people.frame_index is not None and 0 <= people.frame_index < frame_count)
-    ):
-        recognition.people = PeopleInFrame(views=[])
+    recognition.filter_people_evidence(frame_count)
     recognition.appearances = [
         item
         for item in recognition.appearances

@@ -256,6 +256,18 @@ class Recognition(BaseModel):
             )
         )
 
+    def filter_people_evidence(self, frame_count: int) -> None:
+        people = self.people
+        if people is None or not people.views:
+            return
+        valid_frame = people.frame_index is not None and 0 <= people.frame_index < frame_count
+        # 单独的 upper_body 与仅肢体标签冲突时，这帧没有足够的可辨认证据来计数。
+        ambiguous_body = all(view == PersonView.UPPER_BODY for view in people.views) and any(
+            _normalize_tag(tag) == _BODY_ONLY for tag in self.tags
+        )
+        if not valid_frame or ambiguous_body:
+            self.people = PeopleInFrame(views=[])
+
     def tags_with_people_evidence(self) -> list[str]:
         """根据同帧证据生成出镜人数；早期结果只保留没有状态冲突的人数。"""
         tags = [tag for value in self.tags if (tag := _normalize_tag(value))]
