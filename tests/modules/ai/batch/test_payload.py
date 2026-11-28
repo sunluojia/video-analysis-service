@@ -269,6 +269,28 @@ def test_recognize_retains_only_valid_optional_appearances(appearances, indices)
     assert [observation.frame_index for observation in result.value.appearances] == indices
 
 
+@pytest.mark.parametrize("encode", [lambda tags: tags, json.dumps])
+def test_recognize_unwraps_a_single_nested_list_of_tags(encode):
+    result = recognize({"tags": encode([["产品展示", "开箱"]]), "summary": "video"})
+
+    assert result.value.tags == ["产品展示", "开箱"]
+
+
+def test_recognize_keeps_complete_topic_translations_when_one_has_no_translation():
+    result = recognize(
+        {
+            "tags": [],
+            "summary": "video",
+            "topic_translations": [
+                {"topic": "#makeup", "translation": "美妆"},
+                {"topic": "#untranslated"},
+            ],
+        }
+    )
+
+    assert result.value.published_topic_tags() == ["#美妆"]
+
+
 @pytest.mark.parametrize(
     ("arguments", "tags", "summary"),
     [

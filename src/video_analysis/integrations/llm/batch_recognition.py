@@ -9,6 +9,7 @@ from video_analysis.modules.analysis.job.results import (
     Product,
     ProductSize,
     Recognition,
+    TopicTranslation,
 )
 
 _VIEW_FIELDS = ("view", "view_type", "type", "visibility", "face_visibility")
@@ -25,15 +26,8 @@ class RecognitionTool(Recognition):
 def normalize_recognition(arguments: dict) -> dict:
     """Decode Bailian's transport shapes before validating the recognition result."""
     result = {**arguments, "people": _people(arguments.get("people"))}
-    if isinstance(tags := arguments.get("tags"), str):
-        # Bailian can append free text after a complete tags array.
-        try:
-            parsed, _ = _JSON_DECODER.raw_decode(tags.lstrip())
-        except json.JSONDecodeError:
-            pass
-        else:
-            if isinstance(parsed, list):
-                result["tags"] = parsed
+    if "tags" in arguments:
+        result["tags"] = _tags(arguments["tags"])
     if "tags" not in result and isinstance(result.get("summary"), str) and result["summary"]:
         result["tags"] = []
     if "summary" not in result and isinstance(result.get("tags"), list) and result["tags"]:
@@ -43,7 +37,24 @@ def normalize_recognition(arguments: dict) -> dict:
         result["appearances"] = _valid_items(Appearance, appearances)
     if "products" in arguments:
         result["products"] = _products(arguments["products"])
+    if "topic_translations" in arguments:
+        topics = Recognition.decode_list_argument(arguments["topic_translations"])
+        result["topic_translations"] = _valid_items(TopicTranslation, topics)
     return result
+
+
+def _tags(value: object) -> object:
+    if isinstance(value, str):
+        # Bailian can append free text after a complete tags array.
+        try:
+            parsed, _ = _JSON_DECODER.raw_decode(value.lstrip())
+        except json.JSONDecodeError:
+            return value
+        if isinstance(parsed, list):
+            value = parsed
+    if isinstance(value, list) and len(value) == 1 and isinstance(value[0], list):
+        return value[0]
+    return value
 
 
 def _people(raw: object) -> PeopleInFrame:
