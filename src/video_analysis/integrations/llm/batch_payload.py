@@ -1,16 +1,20 @@
 import base64
 import json
+import logging
 from dataclasses import dataclass
 
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
 
+from video_analysis.integrations.llm.batch_recognition import RecognitionTool, normalize_recognition
 from video_analysis.integrations.llm.langchain_client import RETRYABLE_STATUS
 from video_analysis.modules.ai.call.formatting import recognition_prompt, summary_prompt
 from video_analysis.modules.ai.call.models import AiProfile, Usage
 from video_analysis.modules.analysis.job.results import CreatorTags, Recognition
 from video_analysis.modules.scheduling.execution.ports import Answer, Rejected, VideoMaterial
 from video_analysis.modules.scheduling.task.models import TaskKind
+
+log = logging.getLogger(__name__)
 
 CHAT_COMPLETIONS = "/v1/chat/completions"
 LINE_LIMIT = 900 * 1024
@@ -86,7 +90,8 @@ def build_line(
             )
     else:
         content = summary_prompt(material)
-    tool = convert_to_openai_tool(SCHEMAS[kind])
+    schema = RecognitionTool if kind == TaskKind.RECOGNIZE else SCHEMAS[kind]
+    tool = convert_to_openai_tool(schema)
     body = {
         **_parameters(profile),
         "model": profile.model,
@@ -142,8 +147,8 @@ def parse_result(kind: TaskKind, row: dict) -> Answer[Recognition | CreatorTags]
         code = error.get("code") if isinstance(error, dict) else body.get("code")
         return provider_error(code, status if isinstance(status, int) else None)
     try:
-        message = body["choices"][0]["message"]
         schema = SCHEMAS[kind]
+        message = body["choices"][0]["message"]
         calls = message.get("tool_calls") or []
         if calls:
             arguments = next(
@@ -153,10 +158,32 @@ def parse_result(kind: TaskKind, row: dict) -> Answer[Recognition | CreatorTags]
             )
         else:
             arguments = message["content"]
-        value = schema.model_validate_json(arguments)
-    except (AttributeError, IndexError, KeyError, StopIteration, TypeError, ValidationError):
-        return RuntimeError("Bailian Batch returned an invalid structured result")
+        if schema is Recognition:
+            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+            if isinstance(arguments, dict):
+                arguments = normalize_recognition(arguments)
+            value = Recognition.model_validate(arguments)
+        else:
+            value = CreatorTags.model_validate_json(arguments)
+    except ValidationError as error:
+        reasons = []
+        issues = error.errors(include_input=False, include_context=False, include_url=False)
+        for issue in issues[:3]:
+            field = next(iter(issue["loc"]), None)
+            reasons.append(
+                f"{field if field in schema.model_fields else 'arguments'}/{issue['type']}"
+            )
+        return _invalid_result(kind, ", ".join(dict.fromkeys(reasons)))
+    except json.JSONDecodeError:
+        return _invalid_result(kind, "arguments are not valid JSON")
+    except (AttributeError, IndexError, KeyError, StopIteration, TypeError) as error:
+        return _invalid_result(kind, f"invalid completion envelope ({type(error).__name__})")
     return Answer(value, _usage(body.get("usage")))
+
+
+def _invalid_result(kind: TaskKind, reason: str) -> RuntimeError:
+    log.warning("Bailian Batch invalid structured result for %s: %s", kind.value, reason)
+    return RuntimeError("Bailian Batch returned an invalid structured result")
 
 
 def _usage(data: dict | None) -> Usage | None:
