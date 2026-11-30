@@ -81,13 +81,18 @@ async def accept(database: Database, message: AnalyzeVideo | SummarizeCreator) -
 
 
 async def configure_ai(
-    database: Database, *, model: str = "test-model", capacity: int = 10, timeout: float = 5.0
+    database: Database,
+    *,
+    model: str = "test-model",
+    capacity: int = 10,
+    timeout: float = 5.0,
+    params: dict[str, Any] | None = None,
 ) -> None:
     """添加一个模型并让全部 AI 任务改用它；再次调用即切换路由。"""
     async with database.transaction() as session:
         config = AiConfigRepository(session)
         provider = AiProvider(model, "openai")
-        ai_model = AiModel(provider.id, model, capacity, 1000, timeout)
+        ai_model = AiModel(provider.id, model, capacity, 1000, timeout, params or {})
         config.add(provider)
         config.add(ai_model)
         for kind in AI_KINDS:

@@ -22,16 +22,10 @@ from video_analysis.modules.ai.call.service import CallService
 from video_analysis.modules.ai.quota.models import AiPool, AiUsage
 from video_analysis.modules.ai.quota.repository import QuotaRepository
 from video_analysis.modules.analysis.job.repository import JobRepository
-from video_analysis.modules.scheduling.execution.claims import begin_task
 from video_analysis.modules.scheduling.execution.pipeline import Pipeline
-from video_analysis.modules.scheduling.task.models import (
-    AI_KINDS,
-    MEDIA_KINDS,
-    Task,
-    TaskKind,
-    WorkerIdentity,
-)
+from video_analysis.modules.scheduling.task.models import AI_KINDS, MEDIA_KINDS, Task, TaskKind
 from video_analysis.modules.scheduling.task.repository import TaskRepository
+from video_analysis.modules.scheduling.task.service import TaskService
 
 log = logging.getLogger(__name__)
 
@@ -53,7 +47,6 @@ class WorkerLimits:
     listen_per_video: int
     media_timeout: timedelta
     poll_interval: float
-    artifact_cleanup_enabled: bool = True
 
 
 class Worker:
@@ -63,13 +56,13 @@ class Worker:
         pipeline: Pipeline,
         workspace: Workspace,
         limits: WorkerLimits,
-        identity: WorkerIdentity,
+        worker_id: str,
     ) -> None:
         self._database = database
         self._pipeline = pipeline
         self._workspace = workspace
         self._limits = limits
-        self._identity = identity
+        self._worker_id = worker_id
         self._jobs: dict[asyncio.Task, TaskKind] = {}
         self._wake = asyncio.Event()
         self._stopping = False
@@ -78,8 +71,7 @@ class Worker:
         while not self._stopping:
             try:
                 await self._pipeline.recover_expired()
-                if self._limits.artifact_cleanup_enabled:
-                    await self._pipeline.discard_expired()
+                await self._pipeline.discard_expired()
                 await self._dispatch()
             except Exception as error:
                 log.error("调度失败，稍后重试", exc_info=error)
@@ -119,9 +111,7 @@ class Worker:
                 FETCH_KINDS, now, self._limits.listen_per_video
             )
             if task:
-                await begin_task(
-                    session, task, now, self._limits.media_timeout + LEASE_GRACE, self._identity
-                )
+                await self._begin(session, task, now, self._limits.media_timeout)
             return task
 
     async def _admits(
@@ -151,9 +141,7 @@ class Worker:
                 MEDIA_KINDS, now, self._limits.listen_per_video
             )
             if task:
-                await begin_task(
-                    session, task, now, self._limits.media_timeout + LEASE_GRACE, self._identity
-                )
+                await self._begin(session, task, now, self._limits.media_timeout)
             return task
 
     async def _claim_ai(self, pool: AiPool) -> tuple[Task, AiProfile] | None:
@@ -181,8 +169,18 @@ class Worker:
                 return None
             profile = await CallService(session).profile(pool.model_id, kind)
             timeout = timedelta(seconds=profile.timeout_seconds)
-            await begin_task(session, task, now, timeout + LEASE_GRACE, self._identity, profile)
+            await self._begin(session, task, now, timeout, profile)
             return task, profile
+
+    async def _begin(
+        self,
+        session: AsyncSession,
+        task: Task,
+        now: datetime,
+        timeout: timedelta,
+        profile: AiProfile | None = None,
+    ) -> None:
+        await TaskService(session).start(task, now, timeout + LEASE_GRACE, self._worker_id, profile)
 
     def _start(self, task: Task, profile: AiProfile | None = None) -> None:
         job = asyncio.create_task(self._pipeline.run(task, profile))

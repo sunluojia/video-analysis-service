@@ -9,12 +9,12 @@ class BatchRepository(Repository):
     async def accepting(self, batch_id: str, ai_batch_mode: bool | None = None) -> bool:
         """返回批次是否还受理任务；第一次见到的批次登记为未暂停。
 
-        队列消息只在首次登记时初始化模式；模式控制接口优先于排队中的旧消息。
+        百炼 Batch 模式只在第一次见到批次时取自消息，之后以批次接口的设置为准。
         共享锁持有到提交：取消要等正在受理的任务提交，随后把它们一并取消。
         """
         await self._session.execute(
             insert(batches)
-            .values(id=batch_id, paused=False, ai_batch_mode=ai_batch_mode is True)
+            .values(id=batch_id, paused=False, ai_batch_mode=bool(ai_batch_mode))
             .on_conflict_do_nothing()
         )
         stmt = (
@@ -23,16 +23,13 @@ class BatchRepository(Repository):
         return not await self._session.scalar(stmt)
 
     async def set_ai_batch_mode(self, batch_id: str, enabled: bool) -> None:
+        """之后领取的识别和汇总按新模式执行，已提交百炼的请求照常结算。批次可以先于任务设置。"""
         stmt = insert(batches).values(id=batch_id, paused=False, ai_batch_mode=enabled)
         await self._session.execute(
             stmt.on_conflict_do_update(
                 index_elements=[batches.c.id], set_={"ai_batch_mode": enabled}
             )
         )
-
-    async def ai_batch_modes(self) -> dict[str, bool]:
-        stmt = select(batches.c.id, batches.c.ai_batch_mode).order_by(batches.c.id)
-        return dict((await self._session.execute(stmt)).all())
 
     async def set_paused(self, batch_id: str, paused: bool) -> None:
         """暂停只是不再领取该批次的任务，已发出的请求照常完成。批次可以先于任务被暂停。"""

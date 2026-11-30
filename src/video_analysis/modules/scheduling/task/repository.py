@@ -5,7 +5,6 @@ from uuid import UUID
 from sqlalchemy import ColumnElement, Select, and_, func, or_, select, update
 
 from video_analysis.core.database.repository import Repository
-from video_analysis.modules.ai.batch.repository import active_batch_lease
 from video_analysis.modules.analysis.batch.tables import batches
 from video_analysis.modules.analysis.job.models import JobKind, JobStatus
 from video_analysis.modules.analysis.job.results import Listening
@@ -105,40 +104,46 @@ class TaskRepository(Repository):
         )
         return await self._session.scalar(stmt)
 
-    async def batch_candidates(
-        self,
-        kind: TaskKind,
-        now: datetime,
-        limit: int,
-        *,
-        claim_ids: Collection[UUID] | None = None,
-    ) -> list[Task]:
-        stmt = (
-            self._executable(select(Task), now, listen_limit=1)
-            .where(tasks.c.kind == kind, self._batch_mode())
-            .order_by(tasks.c.run_after, tasks.c.id)
-            .limit(limit)
-        )
-        if claim_ids is not None:
-            stmt = stmt.where(tasks.c.id.in_(claim_ids)).with_for_update(of=tasks, skip_locked=True)
+    async def batch_ready(self, kind: TaskKind, now: datetime, limit: int) -> list[Task]:
+        """等待百炼 Batch 的可执行任务，先到的在前。"""
+        stmt = self._batch_ready(kind, now).limit(limit)
         return list(await self._session.scalars(stmt))
 
-    async def fallback_batch(self, task_ids: Collection[UUID]) -> None:
+    async def claim_batch(
+        self, kind: TaskKind, now: datetime, task_ids: Collection[UUID]
+    ) -> list[Task]:
+        """领取其中仍在等待百炼 Batch 的任务；其他 Worker 正在领取的行会被跳过。"""
+        stmt = (
+            self._batch_ready(kind, now)
+            .where(tasks.c.id.in_(task_ids))
+            .with_for_update(of=tasks, skip_locked=True)
+        )
+        return list(await self._session.scalars(stmt))
+
+    async def fall_back(self, task_ids: Collection[UUID]) -> None:
+        """这些请求打包不了，改由实时调用执行。"""
         await self._session.execute(
-            update(tasks)
-            .where(tasks.c.id.in_(task_ids), tasks.c.status == TaskStatus.READY)
-            .values(ai_batch_fallback=True)
+            update(tasks).where(tasks.c.id.in_(task_ids)).values(ai_batch_fallback=True)
+        )
+
+    @classmethod
+    def _batch_ready(cls, kind: TaskKind, now: datetime) -> Select:
+        return (
+            cls._executable(select(Task), now, listen_limit=1)
+            .where(tasks.c.kind == kind, cls._in_batch_mode())
+            .order_by(tasks.c.run_after, tasks.c.id)
         )
 
     @staticmethod
-    def _batch_mode() -> ColumnElement[bool]:
+    def _in_batch_mode() -> ColumnElement[bool]:
         return and_(batches.c.ai_batch_mode.is_(True), tasks.c.ai_batch_fallback.is_(False))
 
     @classmethod
     def _realtime(cls, stmt: Select, batch_kinds: Collection[TaskKind]) -> Select:
+        """去掉交给百炼 Batch 的任务。"""
         if not batch_kinds:
             return stmt
-        return stmt.where(~and_(tasks.c.kind.in_(batch_kinds), cls._batch_mode()))
+        return stmt.where(~and_(tasks.c.kind.in_(batch_kinds), cls._in_batch_mode()))
 
     async def mark_dispatched(self, task: Task, now: datetime) -> None:
         batch_id = select(jobs.c.batch_id).where(jobs.c.id == task.job_id).scalar_subquery()
@@ -149,11 +154,7 @@ class TaskRepository(Repository):
     async def expired(self, now: datetime) -> list[Task]:
         stmt = (
             select(Task)
-            .where(
-                tasks.c.status == TaskStatus.RUNNING,
-                tasks.c.lease_expires_at < now,
-                ~active_batch_lease(tasks.c.lease_id),
-            )
+            .where(tasks.c.status == TaskStatus.RUNNING, tasks.c.lease_expires_at < now)
             .with_for_update(skip_locked=True)
         )
         return list(await self._session.scalars(stmt))

@@ -11,15 +11,16 @@ from video_analysis.core.config.logging_setup import configure_logging
 from video_analysis.core.config.settings import WorkerSettings
 from video_analysis.core.database.engine import Database
 from video_analysis.core.storage.workspace import Workspace
+from video_analysis.integrations.llm.bailian_batch import BailianBatch
 from video_analysis.integrations.llm.langchain_client import LangChainAi
 from video_analysis.integrations.media.ffmpeg import FfmpegMedia, missing_tools, not_found
 from video_analysis.integrations.mq.broker import create_broker
 from video_analysis.integrations.mq.publisher import EventPublisher
 from video_analysis.integrations.scheduler.client import SchedulerClient
-from video_analysis.modules.ai.batch.manager import BatchLimits, BatchManager
+from video_analysis.modules.scheduling.execution.batch import BatchLimits, BatchRunner
 from video_analysis.modules.scheduling.execution.pipeline import Pipeline
 from video_analysis.modules.scheduling.execution.worker import Worker, WorkerLimits
-from video_analysis.modules.scheduling.task.models import RetryPolicy, WorkerIdentity
+from video_analysis.modules.scheduling.task.models import RetryPolicy
 
 log = logging.getLogger(__name__)
 
@@ -54,21 +55,20 @@ async def run(settings: WorkerSettings) -> None:
         listen_per_video=settings.listen_per_video,
         media_timeout=media_timeout,
         poll_interval=settings.poll_interval_seconds,
-        artifact_cleanup_enabled=settings.artifact_cleanup_enabled,
     )
-    identity = WorkerIdentity(settings.worker_id, settings.worker_session_id)
-    worker = Worker(database, pipeline, workspace, limits, identity)
-    batch_manager = BatchManager(
+    worker = Worker(database, pipeline, workspace, limits, settings.worker_id)
+    batch = BatchRunner(
         database,
         pipeline,
+        BailianBatch(),
         BatchLimits(
-            settings.ai_batch_max_items,
-            settings.ai_batch_max_bytes,
-            timedelta(seconds=settings.ai_batch_flush_seconds),
-            timedelta(seconds=settings.ai_batch_poll_seconds),
-            settings.ai_batch_max_active,
+            max_items=settings.ai_batch_max_items,
+            max_bytes=settings.ai_batch_max_bytes,
+            flush_after=timedelta(seconds=settings.ai_batch_flush_seconds),
+            poll_interval=timedelta(seconds=settings.ai_batch_poll_seconds),
+            max_active=settings.ai_batch_max_active,
         ),
-        identity,
+        settings.worker_id,
     )
     publisher = EventPublisher(
         database, create_broker(settings), settings.event_queue, settings.event_actor
@@ -76,7 +76,7 @@ async def run(settings: WorkerSettings) -> None:
 
     def stop() -> None:
         worker.stop()
-        batch_manager.stop()
+        batch.stop()
 
     for stop_signal in (signal.SIGINT, signal.SIGTERM):
         # Windows 不支持信号处理器，退出时由租约回收未完成的任务。
@@ -86,9 +86,8 @@ async def run(settings: WorkerSettings) -> None:
     try:
         async with asyncio.TaskGroup() as running:
             running.create_task(worker.run())
-            running.create_task(batch_manager.run())
+            running.create_task(batch.run())
     finally:
-        stop()
         publishing.cancel()
         with suppress(asyncio.CancelledError):
             await publishing

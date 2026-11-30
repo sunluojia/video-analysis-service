@@ -73,17 +73,22 @@ compose 自带 PostgreSQL 和 Redis，便于单独运行；和调度中心一起
 
 ### 百炼 Batch 异步推理
 
-在调度中心开启批次的「AI 批量模式」后，北京地域百炼 `qwen3.8-flash` 路由的画面识别和作者汇总会进入 Batch 队列。`qwen3.8-omni-flash` 听音使用实时推理。单条 JSONL 超过 900 KiB、素材无法打包或模型路由不支持 Batch 时，该任务由实时 Worker 处理。切换只影响尚未领取的工作，已经提交的百炼任务会继续轮询和结算。
+百炼 Batch 把请求写成文件提交，24 小时内返回结果，费用低于实时调用。两处都打开才会用：
 
-Worker 按模型和阶段分文件，避免同一个百炼文件混装图像请求和纯文本请求。以下配置使用 `VA_` 环境变量，Batch 请求不占用实时模型额度。
+1. **模型：** 在模型的 `params` 顶层设置 `"bailian_batch": true`，表示这个模型可以走 Batch（模型须支持百炼 Batch，如北京地域的 `qwen3.8-flash`）。
+2. **批次：** 调度中心开启批次的「AI 批量模式」，即任务消息里的 `ai_batch_mode`，或之后调用 `PUT /api/batches/{batch_id}/ai-batch-mode`。
+
+这时该批次的视频识别和作者汇总改为攒成文件提交，听音始终实时调用。单条请求超过 900 KiB 或读不到素材的，改由实时调用。开关只影响还没提交的请求，已提交的照常取回结果。
+
+多个 Worker 中同一时刻只有一个负责打包和查询进度（数据库咨询锁），它停了别的 Worker 接手。一个文件只装同一环节、同一模型配置的请求；Batch 请求不占实时模型额度。
 
 | 配置 | 默认值 | 用途 |
 | --- | --- | --- |
-| `VA_AI_BATCH_MAX_ITEMS` | 100 | 单个文件的目标请求数 |
-| `VA_AI_BATCH_FLUSH_SECONDS` | 120 | 最旧就绪请求达到该等待时间时提交 |
-| `VA_AI_BATCH_MAX_BYTES` | 80,000,000 | 单个文件的 JSONL 字节上限 |
-| `VA_AI_BATCH_POLL_SECONDS` | 25 | 百炼任务轮询间隔 |
-| `VA_AI_BATCH_MAX_ACTIVE` | 3 | 所有 Worker 共用的在途百炼任务上限 |
-| `VA_MEDIA_BACKLOG` | 100 | 全局在处理的视频上限，配合剩余磁盘保护 |
+| `VA_AI_BATCH_MAX_ITEMS` | 300 | 一个文件最多装的请求数，装满即提交 |
+| `VA_AI_BATCH_FLUSH_SECONDS` | 120 | 最早的请求等了这么久，没装满也提交 |
+| `VA_AI_BATCH_MAX_BYTES` | 80,000,000 | 一个文件的大小上限 |
+| `VA_AI_BATCH_POLL_SECONDS` | 25 | 查询百炼任务进度的间隔 |
+| `VA_AI_BATCH_MAX_ACTIVE` | 20 | 所有 Worker 合计在途的百炼任务上限 |
+| `VA_MEDIA_BACKLOG` | 350 | 处理中视频数的上限，包括等 Batch 结果的视频，只用来保护磁盘 |
 
-通过 `GET /api/status` 查询各批次开关和在途百炼任务的请求数、完成数及失败数。百炼的完成窗口为 24 小时，分析 Worker 为 Batch 领取保留 25 小时租约。
+`GET /api/status` 的 `batch_jobs` 列出在途的百炼任务及其请求数、完成数和失败数。领取的租约留 25 小时，到期仍没有结果的请求转待核查，由调度中心决定是否补跑。

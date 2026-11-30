@@ -23,6 +23,8 @@ class TaskKind(StrEnum):
 AI_KINDS = frozenset({TaskKind.LISTEN, TaskKind.RECOGNIZE, TaskKind.SUMMARIZE})
 MEDIA_KINDS = frozenset({TaskKind.EXTRACT_FRAMES, TaskKind.EXTRACT_AUDIO})
 """占用 FFmpeg 名额的任务。获取视频只占网络，单独限制下载并发。"""
+BATCH_KINDS = frozenset({TaskKind.RECOGNIZE, TaskKind.SUMMARIZE})
+"""可以交给百炼 Batch 的任务：输入只有图片和文本。"""
 
 
 class TaskStatus(StrEnum):
@@ -31,22 +33,6 @@ class TaskStatus(StrEnum):
     SUCCEEDED = "succeeded"
     FAILED = "failed"
     NEEDS_REVIEW = "needs_review"
-
-
-class AttemptStatus(StrEnum):
-    RUNNING = "running"
-    SUCCEEDED = "succeeded"
-    RETRYING = "retrying"
-    FAILED = "failed"
-    NEEDS_REVIEW = "needs_review"
-    CANCELLED = "cancelled"
-    SUPERSEDED = "superseded"
-
-
-@dataclass(frozen=True)
-class WorkerIdentity:
-    worker_id: str
-    worker_session_id: UUID
 
 
 @dataclass(frozen=True)
@@ -73,22 +59,23 @@ class Task:
     lease_id: UUID | None = None
     """每次领取生成的新标识；只有仍持有该租约的执行才能保存结果，补跑后旧执行不会被误认。"""
     lease_expires_at: datetime | None = None
+    worker_id: str | None = None
+    """最近一次领取它的 Worker，回传阶段事件时供调度中心排查。"""
     result: dict | None = None
     """该阶段的结构化结果，同时回传调度中心。"""
     error: str | None = None
     created_at: datetime = field(default_factory=utcnow)
     finished_at: datetime | None = None
     ai_batch_fallback: bool = False
-    """本轮请求不能打包时，把该阶段交还实时推理。"""
-    retry_generation: int = 0
-    """人工补跑重置尝试次数时递增，后续新建的阶段继承代次。"""
+    """请求超出百炼 Batch 的单条上限，改由实时推理执行。"""
 
-    def start(self, now: datetime, lease: timedelta) -> None:
+    def start(self, now: datetime, lease: timedelta, worker_id: str) -> None:
         self.status = TaskStatus.RUNNING
         self.attempts += 1
         self.started_at = now
         self.lease_id = uuid4()
         self.lease_expires_at = now + lease
+        self.worker_id = worker_id
 
     def succeed(self, now: datetime, result: dict) -> None:
         self.status = TaskStatus.SUCCEEDED
@@ -117,8 +104,6 @@ class Task:
     def retry(self, now: datetime) -> None:
         self.status = TaskStatus.READY
         self.attempts = 0
-        self.ai_batch_fallback = False
-        self.retry_generation += 1
         self.run_after = now
         self.error = None
         self.finished_at = None

@@ -5,40 +5,38 @@ from uuid import UUID
 from sqlalchemy import func, select
 
 from video_analysis.core.database.repository import Repository
-from video_analysis.modules.ai.batch.eligibility import eligible
+from video_analysis.modules.ai.call.models import BAILIAN_BATCH
 from video_analysis.modules.ai.call.tables import ai_calls
-from video_analysis.modules.ai.config.models import AiModel, AiProvider, AiRoute
-from video_analysis.modules.ai.config.tables import ai_models, ai_providers, ai_routes
+from video_analysis.modules.ai.config.models import AiModel, AiRoute
+from video_analysis.modules.ai.config.tables import ai_models, ai_routes
 from video_analysis.modules.ai.quota.models import AiPool
-from video_analysis.modules.scheduling.task.models import TaskKind
+from video_analysis.modules.scheduling.task.models import BATCH_KINDS, TaskKind
 
 
 class QuotaRepository(Repository):
     async def pools(self) -> list[AiPool]:
         """已配置路由的模型额度。"""
         stmt = (
-            select(AiModel, AiRoute, AiProvider)
+            select(AiModel, AiRoute)
             .join(AiRoute, ai_routes.c.model_id == ai_models.c.id)
-            .join(AiProvider, ai_providers.c.id == ai_models.c.provider_id)
             .order_by(ai_models.c.id)
         )
         models: dict[UUID, AiModel] = {}
         shares: dict[UUID, dict[TaskKind, int]] = defaultdict(dict)
-        batch_kinds: dict[UUID, set[TaskKind]] = defaultdict(set)
-        for model, route, provider in await self._session.execute(stmt):
+        for model, route in await self._session.execute(stmt):
             models[model.id] = model
             shares[model.id][route.kind] = route.share
-            if not model.params.get("use_responses_api") and eligible(
-                route.kind, provider.provider, model.name, provider.base_url
-            ):
-                batch_kinds[model.id].add(route.kind)
         return [
             AiPool(
                 model.id,
                 model.max_concurrency,
                 model.requests_per_minute,
                 shares[model.id],
-                frozenset(batch_kinds[model.id]),
+                (
+                    BATCH_KINDS.intersection(shares[model.id])
+                    if model.params.get(BAILIAN_BATCH)
+                    else frozenset()
+                ),
             )
             for model in models.values()
         ]
@@ -50,7 +48,7 @@ class QuotaRepository(Repository):
         )
 
     async def running(self, pool: AiPool) -> dict[TaskKind, int]:
-        """各类任务在途的请求数。"""
+        """各类任务在途的实时请求数；百炼 Batch 请求不占实时额度。"""
         stmt = (
             select(ai_calls.c.kind, func.count())
             .where(

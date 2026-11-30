@@ -21,39 +21,30 @@ from langchain_core.messages.content import (
     create_image_block,
     create_text_block,
 )
-from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIStatusError
 from pydantic import BaseModel
 
-from video_analysis.modules.ai.call.formatting import (
-    filter_frame_evidence,
-    recognition_prompt,
-    summary_prompt,
-)
 from video_analysis.modules.ai.call.models import (
     BAILIAN_EXPLICIT_CACHE,
     EXPLICIT_CACHE_MODELS,
     AiProfile,
     Usage,
 )
-from video_analysis.modules.analysis.job.results import Listening, Recognition
-from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
-from video_analysis.modules.scheduling.execution.ports import (
-    Answer,
-    InvalidAudio,
-    Rejected,
-    VideoMaterial,
+from video_analysis.modules.analysis.job.results import (
+    Listening,
+    Recognition,
+    SummaryDecision,
 )
+from video_analysis.modules.scheduling.execution.ports import Answer, Rejected, VideoMaterial
 
 RETRYABLE_STATUS = frozenset({408, 409, 429})
 """与 OpenAI SDK 的重试判断一致：请求超时、冲突、限流和 5xx 重发可能成功，其余 4xx 重发结果相同。"""
-_INVALID_AUDIO_MESSAGES = ("the audio is empty", "the audio format is illegal")
 log = logging.getLogger(__name__)
 
 
 class LangChainAi:
     def __init__(self) -> None:
-        self._models: dict[tuple[str | None, ...], BaseChatModel] = {}
+        self._models: dict[tuple, BaseChatModel] = {}
 
     async def listen(self, profile: AiProfile, audio: Path) -> Answer[Listening]:
         encoded = _base64(await asyncio.to_thread(audio.read_bytes))
@@ -71,31 +62,24 @@ class LangChainAi:
         )
 
     async def recognize(self, profile: AiProfile, material: VideoMaterial) -> Answer[Recognition]:
-        frames = await asyncio.to_thread(lambda: [path.read_bytes() for path in material.frames])
-        text = recognition_prompt(material, len(frames))
-        images = [
-            create_image_block(base64=_base64(data), mime_type="image/jpeg") for data in frames
-        ]
-        answer = await self._ask(profile, Recognition, create_text_block(text), *images)
-        filter_frame_evidence(answer.value, len(frames))
-        return answer
+        frames = await read_frames(material)
+        images = [create_image_block(base64=data, mime_type="image/jpeg") for data in frames]
+        text = create_text_block(recognition_text(material))
+        return await self._ask(profile, Recognition, text, *images)
 
     async def summarize(
         self, profile: AiProfile, candidates: Sequence[str]
     ) -> Answer[SummaryDecision]:
         return await self._ask(
-            profile, SummaryDecision, create_text_block(summary_prompt(candidates))
+            profile, SummaryDecision, create_text_block(summary_text(candidates))
         )
 
     async def _ask[T: BaseModel](
         self, profile: AiProfile, schema: type[T], *blocks: ContentBlock | dict[str, Any]
     ) -> Answer[T]:
         # Pydantic 定义字段结构，系统提示词定义业务判断；所选模型需支持工具调用。
-        # 汇总保留工具的原始参数，在解析时拒绝旧标签字段和非整数编号。
-        summary = schema is SummaryDecision
-        tool = convert_to_openai_tool(schema) if summary else schema
         model = self._model(profile).with_structured_output(
-            tool, method="function_calling", include_raw=True
+            schema, method="function_calling", include_raw=True
         )
         explicit_cache = (
             _is_bailian_openai(profile)
@@ -118,19 +102,8 @@ class LangChainAi:
             answer = await model.ainvoke(messages)
         except APIStatusError as error:
             if error.status_code < 500 and error.status_code not in RETRYABLE_STATUS:
-                message = str(error)
-                if schema is Listening and error.status_code == 400:
-                    # SDK 的异常消息可能省略独立的审核错误码。
-                    reason = f"{error.code or ''} {error.type or ''} {message}".casefold()
-                    if (
-                        "datainspectionfailed" not in reason
-                        and "inappropriate content" not in reason
-                        and any(text in reason for text in _INVALID_AUDIO_MESSAGES)
-                    ):
-                        raise InvalidAudio(message) from error
-                raise Rejected(message) from error
+                raise Rejected(str(error)) from error
             raise
-        assert isinstance(answer, dict)
         raw, usage = answer["raw"], None
         if isinstance(raw, AIMessage) and (metadata := raw.usage_metadata):
             usage = Usage(
@@ -148,12 +121,9 @@ class LangChainAi:
                 usage.input_tokens,
                 usage.cached_tokens,
             )
-        if parsing_error := answer["parsing_error"]:
-            raise parsing_error
-        value = schema.model_validate(
-            answer["parsed"], strict=True if summary else None, extra="forbid" if summary else None
-        )
-        return Answer(value, usage)
+        if error := answer["parsing_error"]:
+            raise error
+        return Answer(schema.model_validate(answer["parsed"]), usage)
 
     def _model(self, profile: AiProfile) -> BaseChatModel:
         options: dict[str, Any] = profile.model_params
@@ -171,7 +141,7 @@ class LangChainAi:
             if profile.base_url:
                 options["base_url"] = profile.base_url
             if profile.credential_ref:
-                options["api_key"] = _secret(profile.credential_ref)
+                options["api_key"] = secret(profile.credential_ref)
             self._models[key] = init_chat_model(
                 profile.model, model_provider=profile.provider, **options
             )
@@ -189,11 +159,36 @@ def _is_bailian_openai(profile: AiProfile) -> bool:
     }
 
 
-def _secret(name: str) -> str:
+def secret(name: str) -> str:
+    """模型密钥从环境变量读取，数据库只保存变量名。"""
     value = os.environ.get(name)
     if not value:
         raise LookupError(f"环境变量 {name} 未设置")
     return value
+
+
+def recognition_text(material: VideoMaterial) -> str:
+    """识别请求的文字部分，画面按顺序附在其后。"""
+    facts = {
+        "发布描述": material.description,
+        "发布话题": material.topics,
+        "声音类型": material.listening.sounds,
+        "讲话文本": material.listening.transcript,
+    }
+    return (
+        f"视频画面共 {len(material.frames)} 张，按时间顺序附后，序号从 0 开始。\n"
+        f"{json.dumps(facts, ensure_ascii=False, indent=2)}"
+    )
+
+
+def summary_text(candidates: Sequence[str]) -> str:
+    """作者汇总的候选标签，模型按编号决定删减。"""
+    return "\n".join(f"{index}: {tag}" for index, tag in enumerate(candidates))
+
+
+async def read_frames(material: VideoMaterial) -> list[str]:
+    """按顺序读出画面，Base64 编码。"""
+    return await asyncio.to_thread(lambda: [_base64(path.read_bytes()) for path in material.frames])
 
 
 def _base64(data: bytes) -> str:

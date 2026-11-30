@@ -1,8 +1,7 @@
 import socket
 from pathlib import Path
-from uuid import UUID, uuid4
 
-from pydantic import Field, PrivateAttr, SecretStr
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -37,42 +36,33 @@ class ServiceSettings(Settings):
 
 
 class WorkerSettings(ServiceSettings):
-    model_config = SettingsConfigDict(validate_by_name=True)
-
-    worker_id: str = Field(
-        default_factory=socket.gethostname,
-        validation_alias="VIDEO_ANALYSIS_WORKER_ID",
-        min_length=1,
-        max_length=128,
-    )
-    _worker_session_id: UUID = PrivateAttr(default_factory=uuid4)
-
+    worker_id: str = Field(default_factory=socket.gethostname, max_length=128)
+    """本 Worker 的标识，随阶段事件回传，供调度中心排查；默认主机名。"""
     artifact_retention_hours: float = 72
-    artifact_cleanup_enabled: bool = True
     """任务结束后，抽帧图片和音频段保留的时长。"""
     download_slots: int = 4
     media_slots: int = 4
     admission_factor: float = 2
     """等待模型的工作低于模型并发额度之和的这个倍数时，开始新视频。"""
     media_backlog: int = 350
-    """处理中视频数的上限，只用来保护磁盘。"""
+    """处理中视频数的上限，包括等待百炼 Batch 结果的视频，只用来保护磁盘。"""
     min_free_disk_gb: float = 10
     media_timeout_seconds: float = 300
     frame_count: int = 6
     audio_segment_seconds: int = 60
     thread_pool_size: int = 4
     poll_interval_seconds: float = 1
-    ai_batch_max_items: int = Field(default=300, ge=1, le=10_000)
-    ai_batch_flush_seconds: float = Field(default=120, gt=0)
-    ai_batch_max_bytes: int = Field(default=80_000_000, ge=1, le=500_000_000)
-    ai_batch_poll_seconds: float = Field(default=25, gt=0)
-    ai_batch_max_active: int = Field(default=20, ge=1)
     max_attempts: int = 3
     retry_delay_seconds: float = 30
-
-    @property
-    def worker_session_id(self) -> UUID:
-        return self._worker_session_id
+    ai_batch_max_items: int = 300
+    """一个百炼 Batch 文件最多装的请求数，装满即提交。"""
+    ai_batch_max_bytes: int = 80_000_000
+    """一个百炼 Batch 文件的大小上限。"""
+    ai_batch_flush_seconds: float = 120
+    """最早的请求等了这么久，文件没装满也提交。"""
+    ai_batch_poll_seconds: float = 25
+    ai_batch_max_active: int = 20
+    """所有 Worker 合计在途的百炼 Batch 任务上限。"""
 
 
 class ApiSettings(ServiceSettings):

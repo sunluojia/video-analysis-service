@@ -1,54 +1,50 @@
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
-from uuid import UUID
+from typing import Any, Self
+from uuid import UUID, uuid4
 
+from pydantic import TypeAdapter
+
+from video_analysis.core.common.clock import utcnow
 from video_analysis.modules.ai.call.models import AiProfile
 from video_analysis.modules.scheduling.task.models import TaskKind
 
-TERMINAL = frozenset({"completed", "failed", "expired", "cancelled"})
+_PROFILE = TypeAdapter(AiProfile)
 
 
 @dataclass
 class BatchJob:
-    id: UUID
-    provider_id: UUID
-    model_id: UUID
-    model_name: str
+    """提交给百炼 Batch 的一个请求文件。"""
+
     task_kind: TaskKind
-    profile_snapshot: dict
+    profile_snapshot: dict[str, Any]
+    """领取时确定的调用配置，结算时照此记录模型和提示词版本。"""
     request_count: int
-    created_at: datetime
-    updated_at: datetime
-    status: str = "submitting"
-    remote_file_id: str | None = None
-    remote_batch_id: str | None = None
+    id: UUID = field(default_factory=uuid4)
+    remote_id: str | None = None
+    """百炼的任务 ID；提交成功前为 None。"""
+    status: str | None = None
+    """百炼报告的状态，如 validating、in_progress、completed。"""
     completed_count: int = 0
     failed_count: int = 0
-    output_file_id: str | None = None
-    error_file_id: str | None = None
-    error: str | None = None
+    created_at: datetime = field(default_factory=utcnow)
     finished_at: datetime | None = None
+    """各请求都已结算。"""
+
+    @classmethod
+    def of(cls, kind: TaskKind, profile: AiProfile, request_count: int) -> Self:
+        return cls(kind, _PROFILE.dump_python(profile, mode="json"), request_count)
 
     @property
     def profile(self) -> AiProfile:
-        values = self.profile_snapshot.copy()
-        if values["prompt_id"]:
-            values["prompt_id"] = UUID(values["prompt_id"])
-        return AiProfile(model_id=self.model_id, model=self.model_name, **values)
+        return _PROFILE.validate_python(self.profile_snapshot)
 
 
 @dataclass
 class BatchItem:
-    custom_id: str
+    """文件中的一条请求，请求 ID 即阶段任务 ID。"""
+
+    lease_id: UUID
+    """领取时的租约；任务被回收、补跑、取消或重新分析后，这条结果作废。"""
     batch_job_id: UUID
     task_id: UUID
-    job_id: UUID
-    lease_id: UUID
-    model_id: UUID
-    prompt_version: int | None
-    frame_count: int | None
-    line_number: int
-    created_at: datetime
-    status: str = "running"
-    error: str | None = None
-    finished_at: datetime | None = None

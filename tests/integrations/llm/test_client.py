@@ -3,23 +3,20 @@ import logging
 from dataclasses import replace
 from pathlib import Path
 from typing import Any
-from unittest.mock import AsyncMock, sentinel
 from uuid import uuid4
 
 import httpx
 import pytest
 from langchain_openai import ChatOpenAI
 from openai import InternalServerError, RateLimitError
-from pydantic import SecretStr, ValidationError
+from pydantic import SecretStr
 
 from video_analysis.integrations.llm import langchain_client
 from video_analysis.integrations.llm.langchain_client import LangChainAi
 from video_analysis.modules.ai.call.models import BAILIAN_EXPLICIT_CACHE, AiProfile, Usage
-from video_analysis.modules.analysis.job.results import Listening, Recognition
-from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
+from video_analysis.modules.analysis.job.results import Listening, SummaryDecision
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
-    InvalidAudio,
     Rejected,
     VideoMaterial,
 )
@@ -40,16 +37,8 @@ def listen_profile(base_url: str) -> AiProfile:
     )
 
 
-@pytest.mark.parametrize(
-    ("arguments", "error"),
-    [
-        ('{"noise_topic_ids":[1]}', None),
-        ('{"noise_topic_ids":["1"]}', "int_type"),
-        ('{"tags":["凭空新增"]}', "extra_forbidden"),
-    ],
-)
-async def test_summary_uses_numbered_candidates_and_validates_decision_structure(
-    monkeypatch: pytest.MonkeyPatch, arguments: str, error: str | None
+async def test_summary_sends_numbered_candidates_and_reads_the_decision(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     profile = listen_profile("http://test/v1")
 
@@ -65,7 +54,7 @@ async def test_summary_uses_numbered_candidates_and_validates_decision_structure
         tool_call = {
             "id": "call_1",
             "type": "function",
-            "function": {"name": tool["name"], "arguments": arguments},
+            "function": {"name": tool["name"], "arguments": '{"noise_topic_ids":[1]}'},
         }
         return httpx.Response(
             200,
@@ -90,34 +79,9 @@ async def test_summary_uses_numbered_candidates_and_validates_decision_structure
             http_async_client=http_client,
         )
         monkeypatch.setattr(client, "_model", lambda _: model)
-        if error:
-            with pytest.raises(ValidationError, match=error):
-                await client.summarize(profile, ["动物出镜", "#推荐"])
-        else:
-            assert await client.summarize(profile, ["动物出镜", "#推荐"]) == Answer(
-                SummaryDecision(noise_topic_ids=[1])
-            )
+        answer = await client.summarize(profile, ["动物出镜", "#推荐"])
 
-
-async def test_recognition_keeps_only_appearance_observations_with_a_frame(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    frame = tmp_path / "frame.jpg"
-    frame.write_bytes(b"frame")
-    observations = [
-        {"frame_index": 0, "skin_tone": "白肤色", "evidence": "肤色在帧中可见"},
-        {"frame_index": 1, "age_group": "55岁+", "evidence": "帧序号超出输入"},
-        {"frame_index": 0, "evidence": "没有可判断的属性"},
-    ]
-    response = Recognition.model_validate({"tags": [], "summary": "", "appearances": observations})
-    client = LangChainAi()
-    monkeypatch.setattr(client, "_ask", AsyncMock(return_value=Answer(response)))
-    material = VideoMaterial([frame], Listening(sounds=[]), "", [])
-
-    result = (await client.recognize(sentinel.profile, material)).value
-
-    assert len(result.appearances) == 1
-    assert result.appearance_tags() == ["白肤色"]
+    assert answer == Answer(SummaryDecision(noise_topic_ids=[1]))
 
 
 @pytest.mark.parametrize(
@@ -216,7 +180,10 @@ async def test_bailian_uses_a_stable_prefix_and_reports_stream_usage(
             "index": 0,
             "id": "call_1",
             "type": "function",
-            "function": {"name": "Recognition", "arguments": '{"tags":[],"summary":"识别完成"}'},
+            "function": {
+                "name": "Recognition",
+                "arguments": '{"tags":[],"people":{},"summary":"识别完成"}',
+            },
         }
         usage = {
             "prompt_tokens": 3200,
@@ -278,30 +245,17 @@ async def test_bailian_uses_a_stable_prefix_and_reports_stream_usage(
 
 
 @pytest.mark.parametrize(
-    ("status", "code", "message", "error_type"),
-    [
-        (400, "invalid_request_error", "The audio is empty", InvalidAudio),
-        (400, "invalid_request_error", "The audio format is illegal", InvalidAudio),
-        (400, "DataInspectionFailed", "The audio is empty", Rejected),
-        (400, "invalid_request_error", "Inappropriate content. The audio is empty", Rejected),
-        (400, "invalid_request_error", "An unrelated bad request", Rejected),
-        (401, "authentication_error", "The audio is empty", Rejected),
-        (429, "rate_limit_error", "The audio is empty", RateLimitError),
-        (503, "server_error", "The audio is empty", InternalServerError),
-    ],
+    ("status", "error"),
+    [(400, Rejected), (401, Rejected), (429, RateLimitError), (503, InternalServerError)],
 )
-async def test_listen_classifies_only_invalid_audio_400_as_recoverable(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    status: int,
-    code: str,
-    message: str,
-    error_type: type[Exception],
+async def test_only_requests_the_model_refuses_are_rejected(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int, error: type[Exception]
 ) -> None:
+    """内容审核、空音频这类 4xx 重发结果相同；限流和服务端错误可以稍后重发。"""
     audio = tmp_path / "audio.mp3"
     audio.write_bytes(b"ID3")
-    profile = listen_profile("https://dashscope.aliyuncs.com/compatible-mode/v1")
-    body = {"error": {"message": message, "code": code}}
+    profile = listen_profile("http://127.0.0.1:8095/v1")
+    body = {"error": {"message": "The audio is empty", "type": "invalid_request_error"}}
     transport = httpx.MockTransport(lambda _: httpx.Response(status, json=body))
     client = LangChainAi()
     async with httpx.AsyncClient(transport=transport) as http_client:
@@ -313,6 +267,5 @@ async def test_listen_classifies_only_invalid_audio_400_as_recoverable(
             max_retries=0,
         )
         monkeypatch.setattr(client, "_model", lambda _: model)
-        with pytest.raises(error_type, match=message) as raised:
+        with pytest.raises(error, match="The audio is empty"):
             await client.listen(profile, audio)
-        assert isinstance(raised.value, InvalidAudio) == (error_type is InvalidAudio)

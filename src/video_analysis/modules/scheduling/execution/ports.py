@@ -3,12 +3,16 @@
 from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Protocol
+from typing import Any, Protocol
 
 from video_analysis.modules.ai.call.models import AiProfile, Usage
 from video_analysis.modules.analysis.job.models import Material, MediaInfo
-from video_analysis.modules.analysis.job.results import Listening, Recognition
-from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
+from video_analysis.modules.analysis.job.results import (
+    Listening,
+    Recognition,
+    SummaryDecision,
+)
+from video_analysis.modules.scheduling.task.models import TaskKind
 
 
 class Materials(Protocol):
@@ -28,8 +32,9 @@ class Media(Protocol):
         """在整段视频上均匀抽取图片，写入 target，返回图片数。"""
         ...
 
-    async def extract_audio(self, source: Path, target: Path) -> int:
-        """把可听音频段按 000.mp3 起依次写入 target，返回段数。"""
+    async def extract_audio(self, source: Path, target: Path) -> list[int]:
+        """把要听的音频段按 000.mp3 起依次写入 target，返回各段在原音轨中的切段序号；
+        数字静音时没有音频段。"""
         ...
 
 
@@ -43,10 +48,6 @@ class VideoMaterial:
 
 class Rejected(Exception):
     """模型接口拒绝了请求本身，如内容审核不通过、音频为空、参数无效；原样重发结果相同，不再重试。"""
-
-
-class InvalidAudio(Rejected):
-    """模型以 HTTP 400 拒绝了空音频或非法格式的听音请求。"""
 
 
 @dataclass(frozen=True)
@@ -67,3 +68,33 @@ class VideoAi(Protocol):
     async def summarize(
         self, profile: AiProfile, candidates: Sequence[str]
     ) -> Answer[SummaryDecision]: ...
+
+
+@dataclass(frozen=True)
+class BatchProgress:
+    """百炼 Batch 任务的进度；结束后带上各请求的回答或失败原因，按请求 ID。"""
+
+    status: str
+    completed: int
+    failed: int
+    results: dict[str, Answer[Any] | Exception] | None = None
+
+
+class BatchAi(Protocol):
+    """把识别和汇总请求攒成文件交给百炼 Batch 异步推理，请求与实时调用相同。"""
+
+    async def request(
+        self,
+        request_id: str,
+        profile: AiProfile,
+        kind: TaskKind,
+        material: VideoMaterial | Sequence[str],
+    ) -> bytes | None:
+        """一条请求；超出单条大小上限时返回 None，改由实时调用。"""
+        ...
+
+    async def submit(self, profile: AiProfile, requests: bytes) -> str:
+        """上传请求文件并提交，返回百炼的任务 ID。"""
+        ...
+
+    async def check(self, profile: AiProfile, kind: TaskKind, batch_id: str) -> BatchProgress: ...

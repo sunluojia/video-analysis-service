@@ -30,6 +30,7 @@ class AiPool:
     requests_per_minute: int
     shares: Mapping[TaskKind, int]
     batch_kinds: frozenset[TaskKind] = frozenset()
+    """开启批量模式的批次中，改由百炼 Batch 执行的任务类型。"""
 
     def choose(self, usage: AiUsage, now: datetime) -> TaskKind | None:
         """目标份额＋空闲借用。

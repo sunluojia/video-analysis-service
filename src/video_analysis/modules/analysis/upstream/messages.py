@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Any, Literal, Self
+from typing import Annotated, Literal, Self
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -13,7 +13,7 @@ from video_analysis.modules.analysis.job.models import (
     SummaryInput,
     VideoInput,
 )
-from video_analysis.modules.scheduling.task.models import Task, TaskKind, TaskStatus, WorkerIdentity
+from video_analysis.modules.scheduling.task.models import Task, TaskKind, TaskStatus
 
 Label = Annotated[str, Field(min_length=1, max_length=128)]
 
@@ -26,6 +26,7 @@ class JobMessage(BaseModel):
     batch_id: Label
     creator_id: Label
     ai_batch_mode: bool | None = None
+    """批次是否用百炼 Batch；只在批次第一次出现时生效，之后以批次接口的设置为准。"""
 
 
 class AnalyzeVideo(JobMessage, VideoInput):
@@ -33,7 +34,7 @@ class AnalyzeVideo(JobMessage, VideoInput):
 
 
 class SummarizeCreator(JobMessage, SummaryInput):
-    """作者汇总任务，输入是调度中心保存的各成功视频标签。"""
+    """作者汇总任务，输入是调度中心收齐的各视频标签。"""
 
 
 class StageStatus(StrEnum):
@@ -65,26 +66,14 @@ class JobEvent(BaseModel):
     kind: JobKind
     status: JobStatus
     occurred_at: datetime
-    result: dict[str, Any] | None = None
+    result: dict | None = None
     error: str | None = None
     reused_from: str | None = None
     artifacts_until: datetime | None = None
     """抽帧图片和音频段可以获取到此时。"""
-    executor_id: str | None = None
-    executor_session_id: UUID | None = None
-    attempt_id: UUID | None = None
-    retry_generation: int | None = Field(default=None, ge=0)
 
     @classmethod
-    def of(
-        cls,
-        job: Job,
-        now: datetime,
-        *,
-        worker: WorkerIdentity | None = None,
-        attempt_id: UUID | None = None,
-        retry_generation: int | None = None,
-    ) -> Self:
+    def of(cls, job: Job, now: datetime) -> Self:
         return cls(
             job_id=job.external_id,
             run=job.run,
@@ -95,10 +84,6 @@ class JobEvent(BaseModel):
             error=job.error,
             reused_from=job.reused_from,
             artifacts_until=job.artifacts_until,
-            executor_id=worker.worker_id if worker else None,
-            executor_session_id=worker.worker_session_id if worker else None,
-            attempt_id=attempt_id,
-            retry_generation=retry_generation,
         )
 
 
@@ -117,24 +102,16 @@ class StageEvent(BaseModel):
     model: str | None = None
     prompt_version: int | None = None
     """None 表示内置提示词。"""
-    result: dict[str, Any] | None = None
+    result: dict | None = None
     error: str | None = None
     retry_at: datetime | None = None
     executor_id: str | None = None
-    executor_session_id: UUID | None = None
+    """执行这次尝试的 Worker。"""
     attempt_id: UUID | None = None
-    retry_generation: int = 0
+    """这次尝试的租约标识，每次领取都不同。"""
 
     @classmethod
-    def of(
-        cls,
-        job: Job,
-        task: Task,
-        now: datetime,
-        profile: AiProfile | None = None,
-        *,
-        worker: WorkerIdentity | None = None,
-    ) -> Self:
+    def of(cls, job: Job, task: Task, now: datetime, profile: AiProfile | None = None) -> Self:
         status = STAGE_STATUS[task.status]
         return cls(
             job_id=job.external_id,
@@ -149,8 +126,6 @@ class StageEvent(BaseModel):
             result=task.result if status == StageStatus.SUCCEEDED else None,
             error=task.error,
             retry_at=task.run_after if status == StageStatus.RETRYING else None,
-            executor_id=worker.worker_id if worker else None,
-            executor_session_id=worker.worker_session_id if worker else None,
+            executor_id=task.worker_id,
             attempt_id=task.lease_id,
-            retry_generation=task.retry_generation,
         )

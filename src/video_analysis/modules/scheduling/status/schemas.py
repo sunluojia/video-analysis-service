@@ -18,12 +18,13 @@ class ModelUsage(BaseModel):
 
 
 class ActiveBatchJob(BaseModel):
+    """还没结算完的百炼 Batch 任务。"""
+
     id: UUID
-    remote_batch_id: str | None
-    batch_ids: list[str]
-    model_name: str
+    remote_id: str | None
     task_kind: TaskKind
-    status: str
+    model: str
+    status: str | None
     request_count: int
     completed_count: int
     failed_count: int
@@ -38,7 +39,6 @@ class ServiceStatus(BaseModel):
     """可以执行、等待领取的阶段任务数。"""
     running: dict[TaskKind, int]
     models: list[ModelUsage]
-    ai_batch_mode: dict[str, bool]
-    active_batch_jobs: list[ActiveBatchJob]
+    batch_jobs: list[ActiveBatchJob]
     free_disk_bytes: int
     """工作目录所在磁盘的剩余空间。"""

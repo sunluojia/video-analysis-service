@@ -1,5 +1,3 @@
-import pytest
-
 from tests.factories import accept, events, load_job, summary_message, video_message
 from video_analysis.core.database.engine import Database
 from video_analysis.modules.ai.call.repository import CallRepository
@@ -41,11 +39,10 @@ async def test_higher_run_restarts_and_older_run_is_ignored(database: Database) 
     assert await stage_kinds(database) == [TaskKind.FETCH]
 
 
-@pytest.mark.parametrize("ai_batch_mode", [False, True])
 async def test_summary_without_candidates_completes_without_queuing_ai(
-    database: Database, ai_batch_mode: bool
+    database: Database,
 ) -> None:
-    message = summary_message("", "其它室内", "makeup", ai_batch_mode=ai_batch_mode)
+    message = summary_message("", "  ")
     await accept(database, message)
 
     job = await load_job(database, "s-1")

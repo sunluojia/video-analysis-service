@@ -1,44 +1,29 @@
-"""FFmpeg／FFprobe 子进程。超时由调度层控制，取消时结束子进程。"""
+"""FFmpeg／FFprobe 子进程。超时由调度层控制，取消时结束子进程。
+
+下载到的素材也可能是爬取端打好的预抽取素材包，这时直接取包里的图片和音频段。
+"""
 
 import asyncio
 import json
-import logging
 import re
 import shutil
-from fractions import Fraction
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from video_analysis.core.storage.workspace import AUDIO_SEGMENT_INDICES
+from video_analysis.integrations.media import bundle
 from video_analysis.modules.analysis.job.models import MediaInfo
 
-log = logging.getLogger(__name__)
-_AUDIO_MAPPING = re.compile(r"^\s*Stream #0:(\d+) -> #0:0\b", re.MULTILINE)
-_SAMPLE_COUNT = re.compile(r"\bn_samples: (\d+)\b")
-_PEAK_VOLUME = re.compile(r"\bmax_volume: (-?\d+(?:\.\d+)?) dB")
-_MEAN_VOLUME = re.compile(r"\bmean_volume: (-?\d+(?:\.\d+)?) dB")
-_MIN_SEGMENT_BYTES = 1024
-_MIN_SEGMENT_SECONDS = 2.0
-_AUDIO_SAMPLE_RATE = 16_000
-_PCM_BYTES_PER_SAMPLE = 2
-_SILENT_PEAK_DB = -55.0
-_SILENT_MEAN_DB = -65.0
-_LOW_MEAN_PEAK_LIMIT_DB = -45.0
-
-
-_FRAME_RETRY_ERROR = re.compile(
-    r"invalid (?:color space|argument)|could not open encoder|error (?:while )?opening encoder",
-    re.IGNORECASE,
-)
-_FAILED_VIDEO_STREAM = re.compile(
-    r"input from stream 0:(\d+)\b.*invalid color space", re.IGNORECASE
-)
-_COLOR_METADATA = {
+MAX_VOLUME = re.compile(r"max_volume: (\S+) dB")
+DIGITAL_SILENCE_DB = -91.0
+"""volumedetect 对全零采样报告的下限；最小的非零采样约为 -90.3 dB。"""
+MIN_LISTEN_SECONDS = 2
+"""模型拒绝过短的音频，不足 2 秒的尾段不听。"""
+COLOR_TAGS = {
     "color_space": "matrix_coefficients",
     "color_primaries": "colour_primaries",
     "color_transfer": "transfer_characteristics",
 }
-_RESERVED_COLOR_VALUES = {"reserved", "reserved0"}
+"""ffprobe 的色彩标签，及 h264_metadata／hevc_metadata 中对应的选项。"""
 
 
 def missing_tools() -> list[str]:
@@ -55,8 +40,9 @@ class FfmpegMedia:
         self.frame_count = frame_count
         self.segment_seconds = segment_seconds
 
-    @staticmethod
-    async def probe(source: Path) -> MediaInfo:
+    async def probe(self, source: Path) -> MediaInfo:
+        if manifest := await self._manifest(source):
+            return MediaInfo(duration=manifest.duration, has_audio=manifest.has_audio)
         output, _ = await _run(
             "ffprobe", "-v", "error",
             "-show_entries", "format=duration:stream=codec_type",
@@ -71,220 +57,88 @@ class FfmpegMedia:
 
     async def extract_frames(self, source: Path, target: Path) -> int:
         """在整段视频上均匀抽取图片，第 k 张约在 k × 时长 ÷ 张数 处。"""
-        info = await self.probe(source)
-        output_args = (
-            "-vf", f"fps={self.frame_count / info.duration},scale=-2:'min(720,ih)'",
-            "-frames:v", str(self.frame_count), "-start_number", "0",
-        )  # fmt: skip
-        try:
-            await _run(
-                "ffmpeg", "-v", "error", "-i", str(source), *output_args, str(target / "%03d.jpg")
-            )
-        except _ProcessError as error:
-            # EINVAL (-22) 在 POSIX 进程退出码中截断为 234。
-            if error.returncode not in (-22, 234) and not _FRAME_RETRY_ERROR.search(error.stderr):
-                raise
-            try:
-                count = await self._retry_frames(source, target, output_args, error.stderr)
-            except _ProcessError as retry_error:
-                raise RuntimeError(f"{error}\n色彩元数据回退失败：{retry_error}") from retry_error
-            if count is None:
-                raise
-            return count
+        if await self._manifest(source):
+            await asyncio.to_thread(bundle.unpack, source, target)
+        else:
+            info = await self.probe(source)
+            with TemporaryDirectory(dir=source.parent) as scratch:
+                video = await _with_valid_colors(source, Path(scratch))
+                await _run(
+                    "ffmpeg", "-v", "error", "-i", str(video),
+                    "-vf", f"fps={self.frame_count / info.duration},scale=-2:'min(720,ih)'",
+                    "-frames:v", str(self.frame_count), "-start_number", "0",
+                    str(target / "%03d.jpg"),
+                )  # fmt: skip
         return len(list(target.glob("*.jpg")))
 
-    async def _retry_frames(
-        self, source: Path, target: Path, output_args: tuple[str, ...], stderr: str
-    ) -> int | None:
-        if (patch := await _color_patch(source, stderr)) is None:
-            return None
-        index, bitstream_filter = patch
+    async def extract_audio(self, source: Path, target: Path) -> list[int]:
+        """切成固定时长的单声道小文件，返回各段在原音轨中的切段序号。
 
-        # 滤镜图在首帧进入前就会拒绝非法矩阵，因此先在压缩流上改写标签。
-        with TemporaryDirectory(dir=target, prefix=".normalize-") as directory:
-            scratch = Path(directory)
-            normalized = scratch / "source.mp4"
-            await _run(
-                "ffmpeg", "-v", "error", "-i", str(source), "-map", f"0:{index}",
-                "-c:v", "copy", "-bsf:v", bitstream_filter, str(normalized),
-            )  # fmt: skip
-            output = str(scratch / "%03d.jpg")
-            await _run("ffmpeg", "-v", "error", "-i", str(normalized), *output_args, output)
-            frames = list(scratch.glob("*.jpg"))
-            if not frames:
-                return None
-            for frame in frames:
-                frame.replace(target / frame.name)
-            # target 由调度层清空。首次失败可能留下比回退输出更多的帧。
-            for stale in range(len(frames), self.frame_count):
-                (target / f"{stale:03d}.jpg").unlink(missing_ok=True)
-        log.info("抽帧色彩元数据回退成功（%s）", source.parent.name)
-        return len(frames)
-
-    async def extract_audio(self, source: Path, target: Path) -> int:
-        """筛选至少 2 秒的可听单声道 MP3 片段，按原顺序连续编号。"""
-        with TemporaryDirectory(dir=target, prefix=".segments-") as directory:
-            scratch = Path(directory)
-            segments = await self._validated_audio(source, scratch)
-            indices = [int(segment.stem) for segment in segments]
-            published = set()
-            for index, segment in enumerate(segments):
-                name = f"{index:03d}.mp3"
-                segment.replace(target / name)
-                published.add(name)
-            for stale in target.glob("*.mp3"):
-                if stale.stem.isdecimal() and stale.name not in published:
-                    stale.unlink(missing_ok=True)
-            if indices == list(range(len(segments))):
-                (target / AUDIO_SEGMENT_INDICES).unlink(missing_ok=True)
-            else:
-                # 重编号后，阶段产物仍以原视频时间展示。
-                index_file = scratch / AUDIO_SEGMENT_INDICES
-                index_file.write_text(json.dumps(indices), encoding="utf-8")
-                index_file.replace(target / AUDIO_SEGMENT_INDICES)
-        return len(segments)
-
-    async def _validated_audio(self, source: Path, scratch: Path) -> list[Path]:
-        try:
-            peak, _, stream = await _audio_volume(source)
-            if peak <= _SILENT_PEAK_DB:
-                log.info("音轨峰值 %.1f dBFS，跳过听音（%s）", peak, source.parent.name)
-                return []
-            limit = await _audio_sample_limit(source, stream) if stream is not None else None
-        except (_ProcessError, ValueError) as error:
-            log.warning("音轨预检失败，跳过听音（%s）：%s", source.parent.name, error)
-            return []
-
-        min_samples = _MIN_SEGMENT_SECONDS * _AUDIO_SAMPLE_RATE
-        if limit is not None and limit < min_samples:
-            log.info("原音轨不足 %.1f 秒，跳过听音（%s）", _MIN_SEGMENT_SECONDS, source.parent.name)
-            return []
-
-        # 先按 PCM 采样切片，再独立编码 MP3，避免编解码填充改变片段的有效时长。
-        pcm = scratch / "source.pcm"
-        sample_rate = str(_AUDIO_SAMPLE_RATE)
-        mapping = ("-map", f"0:{stream}") if stream is not None else ()
-        await _run(
-            "ffmpeg", "-v", "error", "-i", str(source), "-vn", *mapping,
-            "-ac", "1", "-ar", sample_rate, "-f", "s16le", str(pcm),
+        只有确定是数字静音才跳过，低音量的讲话和音乐照常听音；没测出音量时照常切段，
+        音频无法解码时自然得到 0 段。
+        """
+        if manifest := await self._manifest(source):
+            await asyncio.to_thread(bundle.unpack, source, target)
+            return manifest.audio_indices
+        _, stats = await _run(
+            "ffmpeg", "-hide_banner", "-nostats", "-i", str(source),
+            "-vn", "-af", "volumedetect", "-f", "null", "-",
         )  # fmt: skip
-        total = pcm.stat().st_size // _PCM_BYTES_PER_SAMPLE
-        if limit is not None:
-            total = min(total, limit)
-        segment_samples = self.segment_seconds * _AUDIO_SAMPLE_RATE
-        segments = []
-        for index, start in enumerate(range(0, total, segment_samples)):
-            count = min(segment_samples, total - start)
-            segment = scratch / f"{index:03d}.mp3"
-            if count < min_samples:
-                log.warning(
-                    "丢弃音频段（%s/%s）：音频不足 %.1f 秒",
-                    source.parent.name, segment.name, _MIN_SEGMENT_SECONDS,
-                )  # fmt: skip
-                break
-            await _run(
-                "ffmpeg", "-v", "error", "-f", "s16le", "-ar", sample_rate, "-ac", "1",
-                "-ss", str(index * self.segment_seconds), "-i", str(pcm),
-                "-t", str(count / _AUDIO_SAMPLE_RATE), "-b:a", "48k", str(segment),
-            )  # fmt: skip
-            try:
-                issue = await _audio_segment_issue(segment)
-            except (_ProcessError, ValueError, FileNotFoundError) as error:
-                issue = str(error)
-            if issue is None:
-                segments.append(segment)
-            else:
-                log.warning("丢弃音频段（%s/%s）：%s", source.parent.name, segment.name, issue)
-        return segments
+        volume = MAX_VOLUME.search(stats)
+        if volume and float(volume[1]) <= DIGITAL_SILENCE_DB:
+            return []
+        await _run(
+            "ffmpeg", "-v", "error", "-i", str(source), "-vn", "-ac", "1", "-ar", "16000",
+            "-b:a", "48k", "-f", "segment", "-segment_time", str(self.segment_seconds),
+            str(target / "%03d.mp3"),
+        )  # fmt: skip
+        segments = sorted(target.glob("*.mp3"))
+        if segments and await _duration(segments[-1]) < MIN_LISTEN_SECONDS:
+            segments.pop().unlink()
+        return list(range(len(segments)))
+
+    async def _manifest(self, source: Path) -> bundle.Manifest | None:
+        """素材包的清单；普通视频返回 None。包的抽帧张数和分段时长须与本服务一致。"""
+        manifest = await asyncio.to_thread(bundle.read_manifest, source)
+        if manifest and (manifest.frame_count_config, manifest.segment_seconds_config) != (
+            self.frame_count,
+            self.segment_seconds,
+        ):
+            raise ValueError("预抽取素材包的抽帧张数或音频分段时长与分析服务的配置不同")
+        return manifest
 
 
-async def _audio_volume(source: Path) -> tuple[float, float | None, str | None]:
-    _, stats = await _run(
-        "ffmpeg", "-hide_banner", "-nostats", "-v", "info", "-xerror", "-i", str(source),
-        "-vn", "-af", "volumedetect", "-f", "null", "-",
-    )  # fmt: skip
-    peaks = _PEAK_VOLUME.findall(stats)
-    if not peaks or not any(int(count) > 0 for count in _SAMPLE_COUNT.findall(stats)):
-        raise ValueError("未检测到有效的音频采样或峰值音量")
-    mean = max(map(float, _MEAN_VOLUME.findall(stats)), default=None)
-    stream = _AUDIO_MAPPING.search(stats)
-    return max(map(float, peaks)), mean, stream[1] if stream else None
+async def _with_valid_colors(source: Path, scratch: Path) -> Path:
+    """H.264／HEVC 的色彩标签为保留值时，FFmpeg 的缩放滤镜会直接报错。
 
-
-async def _audio_sample_limit(source: Path, stream: str) -> int | None:
-    """用容器声明的音轨时长去掉 AAC 等输入编码可能留下的尾部填充。"""
+    先在压缩流上把保留值改成“未指定”（2），不重新编码；其他视频原样返回。
+    """
     output, _ = await _run(
-        "ffprobe", "-v", "error", "-select_streams", stream,
-        "-show_entries", "stream=duration_ts,time_base", "-of", "json", str(source),
+        "ffprobe", "-v", "error", "-select_streams", "V:0",
+        "-show_entries", f"stream=codec_name,{','.join(COLOR_TAGS)}", "-of", "json", str(source),
     )  # fmt: skip
-    streams = json.loads(output).get("streams", [])
-    if not streams or "duration_ts" not in streams[0]:
-        return None
-    track = streams[0]
-    duration = int(track["duration_ts"]) * Fraction(track["time_base"])
-    return int(duration * _AUDIO_SAMPLE_RATE) if duration > 0 else None
-
-
-async def _audio_segment_issue(segment: Path) -> str | None:
-    if segment.stat().st_size < _MIN_SEGMENT_BYTES:
-        return f"文件小于 {_MIN_SEGMENT_BYTES} 字节"
-    output, errors = await _run(
-        "ffprobe", "-v", "error", "-select_streams", "a:0", "-show_frames",
-        "-show_entries", "stream=codec_name,sample_rate:frame=nb_samples", "-of", "json",
-        str(segment),
-    )  # fmt: skip
-    if errors.strip():
-        return f"MP3 解码失败：{errors.strip()[-500:]}"
-    info = json.loads(output)
-    streams = info.get("streams", [])
-    if not streams or streams[0].get("codec_name") != "mp3":
-        return "没有有效的 MP3 音频流"
-    rate = int(streams[0].get("sample_rate", 0))
-    samples = sum(int(frame.get("nb_samples", 0)) for frame in info.get("frames", []))
-    if rate <= 0 or samples < _MIN_SEGMENT_SECONDS * rate:
-        return f"解码后音频不足 {_MIN_SEGMENT_SECONDS} 秒"
-
-    peak, mean, _ = await _audio_volume(segment)
-    if peak <= _SILENT_PEAK_DB:
-        return f"音频近静音（峰值 {peak:.1f} dBFS）"
-    # 峰值较高时保留片段，即使较长的停顿将整段平均音量拉低。
-    if mean is not None and mean <= _SILENT_MEAN_DB and peak <= _LOW_MEAN_PEAK_LIMIT_DB:
-        return f"音频近静音（峰值 {peak:.1f} dBFS，平均 {mean:.1f} dBFS）"
-    return None
-
-
-async def _color_patch(source: Path, stderr: str) -> tuple[int, str] | None:
-    output, _ = await _run(
-        "ffprobe", "-v", "error", "-select_streams", "V", "-show_entries",
-        "stream=index,codec_name,color_space,color_primaries,color_transfer", "-of", "json",
-        str(source),
-    )  # fmt: skip
-    streams = json.loads(output).get("streams", [])
-    if match := _FAILED_VIDEO_STREAM.search(stderr):
-        index = int(match[1])
-        stream = next((stream for stream in streams if stream["index"] == index), None)
-    else:
-        # stderr 未标出输入流时，仅在能确定视频流的情况下回退。
-        stream = streams[0] if len(streams) == 1 else None
-    if stream is None or stream.get("codec_name") not in {"h264", "hevc"}:
-        return None
-
-    # H.264/HEVC 中 2 表示 unspecified。只改写保留值，保留有效的色彩标签和范围。
+    stream = json.loads(output)["streams"][0]
     options = [
         f"{option}=2"
-        for tag, option in _COLOR_METADATA.items()
-        if stream.get(tag) in _RESERVED_COLOR_VALUES
+        for tag, option in COLOR_TAGS.items()
+        if stream.get(tag) in ("reserved", "reserved0")
     ]
-    if not options:
-        return None
-    return stream["index"], f"{stream['codec_name']}_metadata={':'.join(options)}"
+    codec = stream.get("codec_name")
+    if not options or codec not in ("h264", "hevc"):
+        return source
+    fixed = scratch / "source.mp4"
+    await _run(
+        "ffmpeg", "-v", "error", "-i", str(source), "-map", "0:V:0", "-c", "copy",
+        "-bsf:v", f"{codec}_metadata={':'.join(options)}", str(fixed),
+    )  # fmt: skip
+    return fixed
 
 
-class _ProcessError(RuntimeError):
-    def __init__(self, tool: str, returncode: int, stderr: str) -> None:
-        self.returncode = returncode
-        self.stderr = stderr
-        super().__init__(f"{tool} 退出码 {returncode}：{stderr.strip()[-500:]}")
+async def _duration(path: Path) -> float:
+    output, _ = await _run(
+        "ffprobe", "-v", "error", "-show_entries", "format=duration", "-of", "csv=p=0", str(path)
+    )
+    return float(output)
 
 
 async def _run(*args: str) -> tuple[str, str]:
@@ -302,5 +156,5 @@ async def _run(*args: str) -> tuple[str, str]:
             await process.wait()
     output, errors = stdout.decode(), stderr.decode(errors="replace")
     if process.returncode:
-        raise _ProcessError(args[0], process.returncode, errors)
+        raise RuntimeError(f"{args[0]} 退出码 {process.returncode}：{errors.strip()[-500:]}")
     return output, errors

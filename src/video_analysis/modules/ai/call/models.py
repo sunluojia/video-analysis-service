@@ -23,6 +23,8 @@ EXPLICIT_CACHE_MODELS = frozenset(
     }
 )
 """百炼（华北2）支持显式缓存的千问模型，见百炼文档「上下文缓存」。"""
+BAILIAN_BATCH = "bailian_batch"
+"""模型参数里的百炼 Batch 开关：设为 true 时，开启批量模式的批次中，识别和汇总改用 Batch。"""
 
 
 class CallOutcome(StrEnum):
@@ -64,9 +66,10 @@ class AiProfile:
 
     @property
     def model_params(self) -> dict:
-        """传给模型客户端的参数。缓存模式由模型接入层处理。"""
+        """传给模型客户端的参数。缓存模式由模型接入层处理，Batch 开关由调度使用。"""
         params = dict(self.params)
         params.pop(BAILIAN_EXPLICIT_CACHE, None)
+        params.pop(BAILIAN_BATCH, None)
         return params
 
     @property

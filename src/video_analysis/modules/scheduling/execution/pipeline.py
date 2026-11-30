@@ -4,66 +4,43 @@ import asyncio
 import hashlib
 import json
 import logging
-from dataclasses import dataclass, replace
 from datetime import datetime, timedelta
 from pathlib import Path
 from typing import Any
 from urllib.parse import quote
 from uuid import UUID
 
-from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from video_analysis.core.common.clock import utcnow
 from video_analysis.core.database.engine import Database
 from video_analysis.core.storage.workspace import Workspace
-from video_analysis.integrations.media.bundle import open_preextract_bundle
-from video_analysis.modules.ai.call.formatting import filter_frame_evidence
 from video_analysis.modules.ai.call.models import AiProfile, CallOutcome, Usage
 from video_analysis.modules.ai.call.repository import CallRepository
 from video_analysis.modules.ai.call.service import CallService
 from video_analysis.modules.analysis.job.models import Job, JobKind, JobStatus, MediaInfo
 from video_analysis.modules.analysis.job.repository import JobRepository
-from video_analysis.modules.analysis.job.results import Listening, Recognition, merge_listening
-from video_analysis.modules.analysis.job.summary_selector import (
-    SummaryDecision,
-    apply_summary_decision,
-)
+from video_analysis.modules.analysis.job.results import Listening, merge_listening
 from video_analysis.modules.analysis.upstream.service import UpstreamService
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
-    InvalidAudio,
     Materials,
     Media,
     Rejected,
     VideoAi,
     VideoMaterial,
 )
-from video_analysis.modules.scheduling.task.attempts import AttemptRepository
-from video_analysis.modules.scheduling.task.models import (
-    RetryPolicy,
-    Task,
-    TaskKind,
-    TaskStatus,
-    WorkerIdentity,
-)
+from video_analysis.modules.scheduling.task.models import RetryPolicy, Task, TaskKind, TaskStatus
 from video_analysis.modules.scheduling.task.repository import TaskRepository
 
 log = logging.getLogger(__name__)
 
 PREPARATION = frozenset({TaskKind.EXTRACT_FRAMES, TaskKind.EXTRACT_AUDIO, TaskKind.LISTEN})
 """完成后需要检查能否开始识别的阶段。"""
-SUMMARY_MAX_ATTEMPTS = 2
 
 
 class WorkerLost(Exception):
     """任务租约到期仍未结束，执行它的 Worker 已中断。"""
-
-
-@dataclass(frozen=True)
-class ExtractedAudio:
-    indices: list[int]
-    segment_seconds: int
 
 
 class Pipeline:
@@ -89,28 +66,42 @@ class Pipeline:
 
     async def run(self, claimed: Task, profile: AiProfile | None = None) -> None:
         """执行一项已领取的任务。AI 任务使用领取时确定的配置，执行期间不再读取路由。"""
+        usage = None
         try:
             if profile is None:
-                output, usage = await self._process_media(claimed), None
+                output = await self._process_media(claimed)
             else:
-                output, usage = await self._ask_ai(claimed, profile)
+                answer = await self._ask_ai(claimed, profile)
+                usage = answer.usage
+                output = await self._output(claimed, answer.value)
         except Exception as error:
-            message = describe(error)
-            if claimed.kind == TaskKind.LISTEN and isinstance(error, InvalidAudio):
-                log.warning(
-                    "视频 %s 音频段 %s 听音降级：%s", claimed.job_id, claimed.segment, message
-                )
-                await self._succeeded(
-                    claimed, Listening(sounds=[], transcript=""), profile, None, call_error=message
-                )
-            else:
-                log.warning("任务 %s %s 失败：%s", claimed.kind, claimed.id, message)
-                await self._failed(claimed, error, profile)
+            await self._failed(claimed, error, profile, usage)
         else:
             await self._succeeded(claimed, output, profile, usage)
 
+    async def settle(
+        self, claimed: Task, profile: AiProfile, answer: Answer[Any] | Exception
+    ) -> None:
+        """保存百炼 Batch 的结果，与实时调用走同样的整理、校验和推进。"""
+        if isinstance(answer, Exception):
+            await self._failed(claimed, answer, profile)
+            return
+        try:
+            output = await self._output(claimed, answer.value)
+        except Exception as error:
+            await self._failed(claimed, error, profile, answer.usage)
+        else:
+            await self._succeeded(claimed, output, profile, answer.usage)
+
+    async def batch_material(self, task: Task) -> VideoMaterial | list[str]:
+        """百炼 Batch 请求的输入：识别用画面和听音结果，汇总用候选标签。"""
+        job = await self._job(task.job_id)
+        if task.kind == TaskKind.RECOGNIZE:
+            return await self._video_material(job)
+        return job.summary.candidates()
+
     async def recover_expired(self) -> None:
-        """回收租约到期的任务：媒体作业按重试策略处理，AI 请求转人工核查或失败。"""
+        """回收租约到期的任务：媒体作业重新排队，AI 请求转人工核查。"""
         async with self._database.transaction() as session:
             now = utcnow()
             await CallRepository(session).expire(now)
@@ -124,7 +115,7 @@ class Pipeline:
                 await self._workspace.discard(job.id)
                 job.artifacts_until = None
 
-    async def _process_media(self, task: Task) -> MediaInfo | Job | int | ExtractedAudio:
+    async def _process_media(self, task: Task) -> MediaInfo | Job | int | list[int]:
         job = await self._job(task.job_id)
         source = self._workspace.source(job.id)
         async with asyncio.timeout(self._media_timeout.total_seconds()):
@@ -132,20 +123,9 @@ class Pipeline:
                 return await self._fetch(job, source)
             if task.kind == TaskKind.EXTRACT_FRAMES:
                 target = await self._workspace.fresh(job.id, "frames")
-                with open_preextract_bundle(source) as bundle:
-                    if bundle is not None:
-                        return await bundle.extract_frames(target)
                 return await self._media.extract_frames(source, target)
             target = await self._workspace.fresh(job.id, "audio")
-            with open_preextract_bundle(source) as bundle:
-                if bundle is not None:
-                    return ExtractedAudio(
-                        await bundle.extract_audio(target), bundle.manifest.segment_seconds_config
-                    )
-            count = await self._media.extract_audio(source, target)
-            return ExtractedAudio(
-                self._workspace.segment_indices(target, count), self._media.segment_seconds
-            )
+            return await self._media.extract_audio(source, target)
 
     async def _fetch(self, job: Job, source: Path) -> MediaInfo | Job:
         """有相同分析的结果时直接采用；否则下载、校验并读取媒体信息。"""
@@ -156,76 +136,37 @@ class Pipeline:
             if earlier:
                 return earlier
         await self._materials.download(job.video.material, source)
-        with open_preextract_bundle(source) as bundle:
-            if bundle is not None:
-                manifest = bundle.manifest
-                log.info(
-                    "预抽取素材 %s frames=%s audio=%s",
-                    job.external_id, manifest.frame_count, len(manifest.audio_indices),
-                )  # fmt: skip
-                return MediaInfo(duration=manifest.duration, has_audio=manifest.has_audio)
         return await self._media.probe(source)
 
-    async def _ask_ai(self, task: Task, profile: AiProfile) -> tuple[Any, Usage | None]:
-        """返回阶段的输出和这次调用的 token 用量。"""
+    async def _ask_ai(self, task: Task, profile: AiProfile) -> Answer[Any]:
         job = await self._job(task.job_id)
         async with asyncio.timeout(profile.timeout_seconds):
-            material = await self._ai_input(task, job)
-            if isinstance(material, list):
-                summary = (
-                    await self._ai.summarize(profile, material)
-                    if material
-                    else Answer(SummaryDecision())
-                )
-                return (material, summary.value), summary.usage
-            if isinstance(material, Path):
-                listening = await self._ai.listen(profile, material)
-                return listening.value, listening.usage
-            answer = await self._ai.recognize(profile, material)
-            return (material.listening, answer.value), answer.usage
+            match task.kind:
+                case TaskKind.LISTEN:
+                    assert task.segment is not None, "听音任务对应一个音频段"
+                    segment = self._workspace.segment(job.id, task.segment)
+                    return await self._ai.listen(profile, segment)
+                case TaskKind.RECOGNIZE:
+                    return await self._ai.recognize(profile, await self._video_material(job))
+                case _:
+                    return await self._ai.summarize(profile, job.summary.candidates())
 
-    async def prepare_ai(self, task: Task) -> Path | VideoMaterial | list[str]:
-        return await self._ai_input(task, await self._job(task.job_id))
-
-    async def _ai_input(self, task: Task, job: Job) -> Path | VideoMaterial | list[str]:
-        if task.kind == TaskKind.SUMMARIZE:
-            try:
-                return job.summary.candidates()
-            except ValidationError as error:
-                raise Rejected("汇总输入缺少有效的视频标签，请重新发起汇总") from error
-        if task.kind == TaskKind.LISTEN:
-            assert task.segment is not None
-            return self._workspace.segment(job.id, task.segment)
+    async def _video_material(self, job: Job) -> VideoMaterial:
         frames = self._workspace.frames(job.id)
         if not frames:
             raise Rejected("没有抽帧图片，不能识别；请重新分析这个视频")
         video, listening = job.video, await self._listening(job.id)
         return VideoMaterial(frames, listening, video.description, video.topics)
 
-    async def settle_batch(
-        self,
-        task: Task,
-        profile: AiProfile,
-        result: Answer[Recognition | SummaryDecision] | Exception,
-        frame_count: int | None,
-    ) -> tuple[bool, str | None]:
-        """返回是否采纳本次尝试的结果，以及失败原因。"""
-        if isinstance(result, Exception):
-            return await self._failed(task, result, profile), describe(result)
-        value = result.value
-        output: tuple[Listening, Recognition] | tuple[list[str], SummaryDecision]
-        if isinstance(value, Recognition):
-            assert frame_count is not None
-            filter_frame_evidence(value, frame_count)
-            output = (await self._listening(task.job_id), value)
-        else:
-            try:
-                candidates = await self.prepare_ai(task)
-            except Rejected as error:
-                return await self._failed(task, error, profile, result.usage), describe(error)
-            assert isinstance(candidates, list)
-            output = (candidates, value)
-        return await self._succeeded(task, output, profile, result.usage)
+    async def _output(self, task: Task, value: Any) -> Any:
+        """把模型的回答整理成阶段输出：识别附上合并的听音结果，汇总按编号删减候选。"""
+        if task.kind == TaskKind.LISTEN:
+            return value
+        job = await self._job(task.job_id)
+        if task.kind == TaskKind.RECOGNIZE:
+            value.drop_unseen_evidence(job.frame_count or 0)
+            return await self._listening(job.id), value
+        return {"tags": value.apply(job.summary.candidates())}
 
     async def _job(self, job_id: UUID) -> Job:
         async with self._database.transaction() as session:
@@ -236,43 +177,30 @@ class Pipeline:
             return merge_listening(await TaskRepository(session).listen_results(job_id))
 
     async def _succeeded(
-        self,
-        claimed: Task,
-        output: Any,
-        profile: AiProfile | None,
-        usage: Usage | None,
-        *,
-        call_error: str | None = None,
-    ) -> tuple[bool, str | None]:
-        """校验并保存阶段输出，听音降级时调用本身记为失败。"""
-        if claimed.kind == TaskKind.SUMMARIZE:
-            candidates, decision = output
-            try:
-                selected = apply_summary_decision(candidates, decision)
-            except ValueError as error:
-                message = describe(error)
-                log.warning("任务 %s %s 失败：%s", claimed.kind, claimed.id, message)
-                return await self._failed(claimed, error, profile, usage), message
-            output = {"tags": selected}
+        self, claimed: Task, output, profile: AiProfile | None, usage: Usage | None
+    ) -> None:
         async with self._database.transaction() as session:
             now = utcnow()
             if claimed.kind.uses_ai:
-                outcome = CallOutcome.SUCCEEDED if call_error is None else CallOutcome.FAILED
                 await CallRepository(session).finish(
-                    claimed, outcome, now, error=call_error, usage=usage
+                    claimed, CallOutcome.SUCCEEDED, now, usage=usage
                 )
             task = await self._current(session, claimed)
             if task is None:
-                return False, None
+                return
             await self._advance(session, task, output, profile, now)
         if claimed.kind == TaskKind.RECOGNIZE:
             # 识别已保存，下载的视频不再需要；抽帧图片和音频段保留到保留期结束。
             await self._workspace.discard_source(claimed.job_id)
-        return True, None
 
     async def _failed(
-        self, claimed: Task, error: Exception, profile: AiProfile | None, usage: Usage | None = None
-    ) -> bool:
+        self,
+        claimed: Task,
+        error: Exception,
+        profile: AiProfile | None,
+        usage: Usage | None = None,
+    ) -> None:
+        log.warning("任务 %s %s 失败：%s", claimed.kind, claimed.id, describe(error))
         async with self._database.transaction() as session:
             now = utcnow()
             if claimed.kind.uses_ai:
@@ -281,10 +209,8 @@ class Pipeline:
                 )
                 await CallRepository(session).finish(claimed, outcome, now, describe(error), usage)
             task = await self._current(session, claimed)
-            if task is None:
-                return False
-            await self._record_failure(session, task, error, now, profile)
-            return True
+            if task is not None:
+                await self._record_failure(session, task, error, now, profile)
 
     @staticmethod
     async def _current(session: AsyncSession, claimed: Task) -> Task | None:
@@ -298,13 +224,12 @@ class Pipeline:
         self,
         session: AsyncSession,
         task: Task,
-        output: Any,
+        output,
         profile: AiProfile | None,
         now: datetime,
     ) -> None:
         tasks, upstream = TaskRepository(session), UpstreamService(session)
         job = await JobRepository(session).require(Job, task.job_id, lock=True)
-        generation = task.retry_generation
         match task.kind:
             case TaskKind.FETCH if isinstance(output, Job):
                 task.succeed(now, {"reused_from": output.external_id})
@@ -322,17 +247,17 @@ class Pipeline:
                 )
                 job.fetched(output)
                 job.analysis_key = await self._analysis_key(session, job)
-                tasks.add(Task(TaskKind.EXTRACT_FRAMES, job.id, retry_generation=generation))
+                tasks.add(Task(TaskKind.EXTRACT_FRAMES, job.id))
                 if output.has_audio:
-                    tasks.add(Task(TaskKind.EXTRACT_AUDIO, job.id, retry_generation=generation))
+                    tasks.add(Task(TaskKind.EXTRACT_AUDIO, job.id))
             case TaskKind.EXTRACT_FRAMES:
                 job.frame_count = output
                 task.succeed(now, _frames_result(job))
             case TaskKind.EXTRACT_AUDIO:
-                job.segment_count = len(output.indices)
-                task.succeed(now, _audio_result(job, output.indices, output.segment_seconds))
+                job.segment_count = len(output)
+                task.succeed(now, _audio_result(job, output, self._media.segment_seconds))
                 for segment in range(job.segment_count):
-                    tasks.add(Task(TaskKind.LISTEN, job.id, segment, retry_generation=generation))
+                    tasks.add(Task(TaskKind.LISTEN, job.id, segment))
             case TaskKind.LISTEN:
                 task.succeed(now, output.model_dump(mode="json"))
             case TaskKind.RECOGNIZE:
@@ -353,23 +278,17 @@ class Pipeline:
                 task.succeed(now, output)
                 job.complete_summary(output["tags"], now)
 
-        worker = await AttemptRepository(session).finish(task, now)
-        await upstream.report_task(job, task, now, profile, worker=worker)
+        await upstream.report_task(job, task, now, profile)
         if task.kind == TaskKind.FETCH and job.segment_count == 0:
             await upstream.report_skipped(
-                job,
-                TaskKind.EXTRACT_AUDIO,
-                "视频没有音轨，不需要听音",
-                now,
-                worker=worker,
-                retry_generation=generation,
+                job, TaskKind.EXTRACT_AUDIO, "视频没有音轨，不需要听音", now
             )
         if task.kind in PREPARATION and job.ready_for_recognition(
             len(await tasks.listen_results(job.id))
         ):
-            tasks.add(Task(TaskKind.RECOGNIZE, job.id, retry_generation=generation))
+            tasks.add(Task(TaskKind.RECOGNIZE, job.id))
         if job.status == JobStatus.COMPLETED:
-            await self._settle(upstream, job, task, now, worker)
+            await self._settle(upstream, job, now)
 
     async def _record_failure(
         self,
@@ -380,51 +299,27 @@ class Pipeline:
         profile: AiProfile | None = None,
     ) -> None:
         message = describe(error)
-        retry = self._retry
-        summary = task.kind == TaskKind.SUMMARIZE
-        if summary:
-            retry = replace(retry, max_attempts=min(retry.max_attempts, SUMMARY_MAX_ATTEMPTS))
-        summary_exhausted = summary and task.attempts >= SUMMARY_MAX_ATTEMPTS
-        if (
-            not summary_exhausted
-            and task.kind.uses_ai
-            and isinstance(error, TimeoutError | WorkerLost)
-        ):
+        if task.kind.uses_ai and isinstance(error, TimeoutError | WorkerLost):
             task.hold_for_review(message, now)
         else:
-            task.fail(message, now, None if isinstance(error, Rejected) else retry)
+            task.fail(message, now, None if isinstance(error, Rejected) else self._retry)
         upstream = UpstreamService(session)
         job = await JobRepository(session).require(Job, task.job_id, lock=True)
-        worker = await AttemptRepository(session).finish(task, now)
-        await upstream.report_task(job, task, now, profile, worker=worker)
-        if task.status == TaskStatus.READY:
+        await upstream.report_task(job, task, now, profile)
+        if task.status == TaskStatus.READY or job.status == JobStatus.FAILED:
+            # 等待重试，或任务已因别的阶段失败而结束。
             return
         if task.status == TaskStatus.NEEDS_REVIEW:
-            if job.status == JobStatus.FAILED:
-                return
             job.hold_for_review(message, now)
         else:
             job.fail(message, now)
-        await self._settle(upstream, job, task, now, worker)
+        await self._settle(upstream, job, now)
 
-    async def _settle(
-        self,
-        upstream: UpstreamService,
-        job: Job,
-        task: Task,
-        now: datetime,
-        worker: WorkerIdentity | None,
-    ) -> None:
+    async def _settle(self, upstream: UpstreamService, job: Job, now: datetime) -> None:
         """任务结束：确定抽帧图片和音频段的保留期，回传结果。"""
         if job.kind == JobKind.VIDEO and not job.reused_from:
             job.artifacts_until = now + self._retention
-        await upstream.report_job(
-            job,
-            now,
-            worker=worker,
-            attempt_id=task.lease_id,
-            retry_generation=task.retry_generation,
-        )
+        await upstream.report_job(job, now)
 
     async def _analysis_key(
         self, session: AsyncSession, job: Job, recognize: AiProfile | None = None
@@ -454,7 +349,7 @@ def _artifact_url(job: Job, kind: str, index: int) -> str:
     return f"/api/jobs/{quote(job.external_id, safe='')}/{kind}/{index}"
 
 
-def _frames_result(job: Job) -> dict[str, object]:
+def _frames_result(job: Job) -> dict:
     count, duration = job.frame_count or 0, job.duration or 0
     frames = [
         {"index": i, "at": round(i * duration / count, 1), "url": _artifact_url(job, "frames", i)}
@@ -463,7 +358,8 @@ def _frames_result(job: Job) -> dict[str, object]:
     return {"frame_count": count, "frames": frames}
 
 
-def _audio_result(job: Job, indices: list[int], segment_seconds: int) -> dict[str, object]:
+def _audio_result(job: Job, indices: list[int], segment_seconds: int) -> dict:
+    """各段的起止时间按它在原音轨中的切段序号计算。"""
     duration = job.duration or 0
     segments = [
         {
@@ -474,9 +370,9 @@ def _audio_result(job: Job, indices: list[int], segment_seconds: int) -> dict[st
         }
         for i, original in enumerate(indices)
     ]
-    result: dict[str, object] = {"segment_count": len(indices), "segments": segments}
+    result: dict = {"segment_count": len(indices), "segments": segments}
     if not indices:
-        result["skip_reason"] = "没有可听的音频片段"
+        result["skip_reason"] = "数字静音或音频过短，不需要听音"
     return result
 
 

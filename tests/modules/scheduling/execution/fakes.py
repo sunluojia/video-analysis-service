@@ -4,14 +4,18 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
 from typing import Any
-from uuid import uuid4
 
 from video_analysis.core.database.engine import Database
 from video_analysis.core.storage.workspace import Workspace
 from video_analysis.modules.ai.call.models import AiProfile, Usage
 from video_analysis.modules.analysis.job.models import Material, MediaInfo
-from video_analysis.modules.analysis.job.results import Listening, Recognition, Sound
-from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
+from video_analysis.modules.analysis.job.results import (
+    Listening,
+    PeopleInFrame,
+    Recognition,
+    Sound,
+    SummaryDecision,
+)
 from video_analysis.modules.scheduling.execution.pipeline import Pipeline
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
@@ -22,7 +26,7 @@ from video_analysis.modules.scheduling.execution.ports import (
     VideoMaterial,
 )
 from video_analysis.modules.scheduling.execution.worker import Worker, WorkerLimits
-from video_analysis.modules.scheduling.task.models import RetryPolicy, WorkerIdentity
+from video_analysis.modules.scheduling.task.models import RetryPolicy
 
 NO_RETRY = RetryPolicy(max_attempts=1)
 USAGE = Usage(input_tokens=2000, output_tokens=100, cached_tokens=1500)
@@ -61,10 +65,10 @@ class FakeMedia(Media):
             (target / f"{index:03d}.jpg").write_bytes(b"jpg")
         return self.frame_count
 
-    async def extract_audio(self, source: Path, target: Path) -> int:
+    async def extract_audio(self, source: Path, target: Path) -> list[int]:
         for index in range(self.segments):
             (target / f"{index:03d}.mp3").write_bytes(b"mp3")
-        return self.segments
+        return list(range(self.segments))
 
 
 class FakeAi(VideoAi):
@@ -102,9 +106,12 @@ class FakeAi(VideoAi):
         await self._call(profile)
         if material.description in self.rejected:
             raise Rejected("Error code: 400 - Input image data may contain inappropriate content")
-        return Answer(
-            Recognition(tags=[material.description], summary=material.listening.transcript), USAGE
+        recognition = Recognition(
+            tags=[material.description],
+            people=PeopleInFrame(),
+            summary=material.listening.transcript,
         )
+        return Answer(recognition, USAGE)
 
     async def summarize(
         self, profile: AiProfile, candidates: Sequence[str]
@@ -140,7 +147,7 @@ class Setup:
         workspace: Workspace,
         *,
         ai: FakeAi | None = None,
-        media: FakeMedia | None = None,
+        media: Media | None = None,
         retention: timedelta = timedelta(hours=1),
         retry: RetryPolicy = NO_RETRY,
     ) -> None:
@@ -160,14 +167,7 @@ class Setup:
             retention,
         )
 
-    def worker(
-        self,
-        *,
-        admission_factor: float = 10,
-        backlog: int = 10,
-        identity: WorkerIdentity | None = None,
-        artifact_cleanup_enabled: bool = True,
-    ) -> Worker:
+    def worker(self, *, admission_factor: float = 10, backlog: int = 10) -> Worker:
         limits = WorkerLimits(
             download_slots=4,
             media_slots=2,
@@ -177,15 +177,8 @@ class Setup:
             listen_per_video=2,
             media_timeout=timedelta(seconds=5),
             poll_interval=0.05,
-            artifact_cleanup_enabled=artifact_cleanup_enabled,
         )
-        return Worker(
-            self.database,
-            self.pipeline,
-            self.workspace,
-            limits,
-            identity or WorkerIdentity("test-worker", uuid4()),
-        )
+        return Worker(self.database, self.pipeline, self.workspace, limits, "test-worker")
 
     @asynccontextmanager
     async def running(self, *, workers: int = 1, **limits: Any) -> AsyncIterator[None]:
