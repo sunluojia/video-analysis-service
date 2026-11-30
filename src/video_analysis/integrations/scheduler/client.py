@@ -8,6 +8,7 @@ import anyio
 import httpx
 
 from video_analysis.modules.analysis.job.models import Material
+from video_analysis.modules.scheduling.execution.ports import MaterialMissing
 
 log = logging.getLogger(__name__)
 
@@ -47,6 +48,8 @@ class SchedulerClient:
         headers = {"Range": f"bytes={offset}-"} if offset else {}
         url = f"/api/materials/{quote(material.id, safe='')}"
         async with self._http.stream("GET", url, headers=headers) as response:
+            if response.status_code == httpx.codes.NOT_FOUND:
+                raise MaterialMissing("原视频已不在，需要重新下载")
             response.raise_for_status()
             # 调度中心没有按范围返回时整份重写。
             mode = "ab" if response.status_code == httpx.codes.PARTIAL_CONTENT else "wb"

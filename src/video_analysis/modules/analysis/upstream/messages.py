@@ -71,9 +71,11 @@ class JobEvent(BaseModel):
     reused_from: str | None = None
     artifacts_until: datetime | None = None
     """抽帧图片和音频段可以获取到此时。"""
+    error_code: str | None = None
+    """失败原因的代码，供调度中心自动处理。目前只有 material_missing：原视频已不在，要重新下载。"""
 
     @classmethod
-    def of(cls, job: Job, now: datetime) -> Self:
+    def of(cls, job: Job, now: datetime, error_code: str | None = None) -> Self:
         return cls(
             job_id=job.external_id,
             run=job.run,
@@ -84,6 +86,7 @@ class JobEvent(BaseModel):
             error=job.error,
             reused_from=job.reused_from,
             artifacts_until=job.artifacts_until,
+            error_code=error_code,
         )
 
 

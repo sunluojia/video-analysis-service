@@ -99,7 +99,7 @@ async def test_video_result_is_reported_with_every_stage(database: Database, set
     assert accepted["status"] == "accepted"
     assert completed["result"]["listening"]["transcript"] == "第000段\n第001段"
     assert completed["result"]["recognition"]["tags"] == ["美妆", "口播"]
-    # 下载的视频在识别后删除，抽帧图片保留到保留期结束。
+    # 原视频在抽好图片和音频后删除，抽帧图片保留到保留期结束。
     job = await load_job(database)
     assert completed["artifacts_until"] is not None
     assert not setup.workspace.source(job.id).exists()
@@ -369,7 +369,7 @@ async def test_retry_after_files_expire_starts_again_from_the_video(
         workspace,
         ai=FakeAi(slow={"美妆"}),
         media=FakeMedia(segments=0),
-        retention=timedelta(0),
+        failed_retention=timedelta(0),
     )
     await configure_ai(database, timeout=0.2)
     await accept(database, video_message())

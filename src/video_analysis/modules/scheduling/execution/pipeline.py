@@ -24,6 +24,7 @@ from video_analysis.modules.analysis.job.results import Listening, merge_listeni
 from video_analysis.modules.analysis.upstream.service import UpstreamService
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
+    MaterialMissing,
     Materials,
     Media,
     Rejected,
@@ -35,7 +36,8 @@ from video_analysis.modules.scheduling.task.repository import TaskRepository
 
 log = logging.getLogger(__name__)
 
-PREPARATION = frozenset({TaskKind.EXTRACT_FRAMES, TaskKind.EXTRACT_AUDIO, TaskKind.LISTEN})
+EXTRACTION = frozenset({TaskKind.EXTRACT_FRAMES, TaskKind.EXTRACT_AUDIO})
+PREPARATION = EXTRACTION | {TaskKind.LISTEN}
 """完成后需要检查能否开始识别的阶段。"""
 
 
@@ -54,6 +56,7 @@ class Pipeline:
         retry: RetryPolicy,
         media_timeout: timedelta,
         retention: timedelta,
+        failed_retention: timedelta,
     ) -> None:
         self._database = database
         self._workspace = workspace
@@ -63,6 +66,7 @@ class Pipeline:
         self._retry = retry
         self._media_timeout = media_timeout
         self._retention = retention
+        self._failed_retention = failed_retention
 
     async def run(self, claimed: Task, profile: AiProfile | None = None) -> None:
         """执行一项已领取的任务。AI 任务使用领取时确定的配置，执行期间不再读取路由。"""
@@ -128,14 +132,16 @@ class Pipeline:
             return await self._media.extract_audio(source, target)
 
     async def _fetch(self, job: Job, source: Path) -> MediaInfo | Job:
-        """有相同分析的结果时直接采用；否则下载、校验并读取媒体信息。"""
+        """有相同分析的结果时直接采用；否则先从共用素材目录取，没有再下载，校验后读取媒体信息。"""
         if job.video.allow_reuse:
             async with self._database.transaction() as session:
                 key = await self._analysis_key(session, job)
                 earlier = await JobRepository(session).reusable(key)
             if earlier:
                 return earlier
-        await self._materials.download(job.video.material, source)
+        material = job.video.material
+        if not await self._workspace.take(material.sha256, material.size, source):
+            await self._materials.download(material, source)
         return await self._media.probe(source)
 
     async def _ask_ai(self, task: Task, profile: AiProfile) -> Answer[Any]:
@@ -188,10 +194,10 @@ class Pipeline:
             task = await self._current(session, claimed)
             if task is None:
                 return
-            await self._advance(session, task, output, profile, now)
-        if claimed.kind == TaskKind.RECOGNIZE:
-            # 识别已保存，下载的视频不再需要；抽帧图片和音频段保留到保留期结束。
-            await self._workspace.discard_source(claimed.job_id)
+            job = await self._advance(session, task, output, profile, now)
+        if claimed.kind in EXTRACTION and job.media_extracted:
+            # 图片和音频都已抽好，原视频不再需要；识别和补跑都用抽好的图片和音频。
+            await self._workspace.discard_source(job.id)
 
     async def _failed(
         self,
@@ -227,7 +233,7 @@ class Pipeline:
         output,
         profile: AiProfile | None,
         now: datetime,
-    ) -> None:
+    ) -> Job:
         tasks, upstream = TaskRepository(session), UpstreamService(session)
         job = await JobRepository(session).require(Job, task.job_id, lock=True)
         match task.kind:
@@ -289,6 +295,7 @@ class Pipeline:
             tasks.add(Task(TaskKind.RECOGNIZE, job.id))
         if job.status == JobStatus.COMPLETED:
             await self._settle(upstream, job, now)
+        return job
 
     async def _record_failure(
         self,
@@ -302,7 +309,8 @@ class Pipeline:
         if task.kind.uses_ai and isinstance(error, TimeoutError | WorkerLost):
             task.hold_for_review(message, now)
         else:
-            task.fail(message, now, None if isinstance(error, Rejected) else self._retry)
+            final = isinstance(error, Rejected | MaterialMissing)
+            task.fail(message, now, None if final else self._retry)
         upstream = UpstreamService(session)
         job = await JobRepository(session).require(Job, task.job_id, lock=True)
         await upstream.report_task(job, task, now, profile)
@@ -313,13 +321,20 @@ class Pipeline:
             job.hold_for_review(message, now)
         else:
             job.fail(message, now)
-        await self._settle(upstream, job, now)
+        code = MaterialMissing.code if isinstance(error, MaterialMissing) else None
+        await self._settle(upstream, job, now, code)
 
-    async def _settle(self, upstream: UpstreamService, job: Job, now: datetime) -> None:
-        """任务结束：确定抽帧图片和音频段的保留期，回传结果。"""
+    async def _settle(
+        self, upstream: UpstreamService, job: Job, now: datetime, error_code: str | None = None
+    ) -> None:
+        """任务结束：确定抽帧图片和音频段的保留期，回传结果。
+
+        完成的按完成的保留期；失败和待核查的留给补跑复用，按另一个保留期。
+        """
         if job.kind == JobKind.VIDEO and not job.reused_from:
-            job.artifacts_until = now + self._retention
-        await upstream.report_job(job, now)
+            completed = job.status == JobStatus.COMPLETED
+            job.artifacts_until = now + (self._retention if completed else self._failed_retention)
+        await upstream.report_job(job, now, error_code)
 
     async def _analysis_key(
         self, session: AsyncSession, job: Job, recognize: AiProfile | None = None

@@ -39,8 +39,8 @@ class UpstreamService:
     async def accept_summary(self, message: SummarizeCreator) -> None:
         await self._accept(message, JobKind.SUMMARY, SummaryInput, TaskKind.SUMMARIZE)
 
-    async def report_job(self, job: Job, now: datetime) -> None:
-        await self._outbox.put(JobEvent.of(job, now))
+    async def report_job(self, job: Job, now: datetime, error_code: str | None = None) -> None:
+        await self._outbox.put(JobEvent.of(job, now, error_code))
 
     async def report_task(
         self, job: Job, task: Task, now: datetime, profile: AiProfile | None = None

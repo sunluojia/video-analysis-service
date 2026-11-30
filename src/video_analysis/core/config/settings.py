@@ -38,8 +38,13 @@ class ServiceSettings(Settings):
 class WorkerSettings(ServiceSettings):
     worker_id: str = Field(default_factory=socket.gethostname, max_length=128)
     """本 Worker 的标识，随阶段事件回传，供调度中心排查；默认主机名。"""
+    material_dir: Path | None = None
+    """与爬虫同机部署时的共享素材目录，爬虫放入下载好的视频或预抽取包，文件名是 SHA-256。
+    设置后先从这里取，不经调度中心中转；须与工作目录在同一个挂载点上，取走时才只是改名。"""
     artifact_retention_hours: float = 72
-    """任务结束后，抽帧图片和音频段保留的时长。"""
+    """分析完成后，抽帧图片和音频段再保留多久；设为 0 即完成就删。"""
+    failed_artifact_retention_hours: float = 72
+    """分析失败或待核查时，抽帧图片和音频段保留多久；期间补跑直接复用，过期后从获取视频重来。"""
     download_slots: int = 4
     media_slots: int = 4
     admission_factor: float = 2

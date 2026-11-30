@@ -17,8 +17,14 @@ from video_analysis.modules.scheduling.task.models import TaskKind
 
 class Materials(Protocol):
     async def download(self, material: Material, target: Path) -> None:
-        """下载到 target，并按大小和 SHA-256 校验；不一致时报错。"""
+        """下载到 target，并按大小和 SHA-256 校验；不一致时报错，已不存在时报 MaterialMissing。"""
         ...
+
+
+class MaterialMissing(Exception):
+    """原视频已不在（用完已删、过期清理或从未上传），重试也取不到，要由调度中心重新下载。"""
+
+    code = "material_missing"
 
 
 class Media(Protocol):

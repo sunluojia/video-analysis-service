@@ -31,7 +31,7 @@ async def run(settings: WorkerSettings) -> None:
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(settings.thread_pool_size))
     database = Database(settings.database_url)
-    workspace = Workspace(settings.work_root)
+    workspace = Workspace(settings.work_root, settings.material_dir)
     scheduler = SchedulerClient(settings.scheduler_url, settings.service_token.get_secret_value())
     media_timeout = timedelta(seconds=settings.media_timeout_seconds)
     pipeline = Pipeline(
@@ -45,6 +45,7 @@ async def run(settings: WorkerSettings) -> None:
         RetryPolicy(settings.max_attempts, timedelta(seconds=settings.retry_delay_seconds)),
         media_timeout,
         timedelta(hours=settings.artifact_retention_hours),
+        timedelta(hours=settings.failed_artifact_retention_hours),
     )
     limits = WorkerLimits(
         download_slots=settings.download_slots,

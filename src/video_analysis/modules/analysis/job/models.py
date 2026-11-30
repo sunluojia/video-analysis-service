@@ -148,6 +148,11 @@ class Job:
             self.finished_at = now
 
     @property
+    def media_extracted(self) -> bool:
+        """图片和音频都已抽好（没有音轨时只看图片），之后不再需要原视频。"""
+        return self.frame_count is not None and self.segment_count is not None
+
+    @property
     def artifacts_discarded(self) -> bool:
         """已结束的视频任务，抽帧图片和音频段过了保留期已经清理。"""
         return (

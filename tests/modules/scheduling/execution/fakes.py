@@ -19,6 +19,7 @@ from video_analysis.modules.analysis.job.results import (
 from video_analysis.modules.scheduling.execution.pipeline import Pipeline
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
+    MaterialMissing,
     Materials,
     Media,
     Rejected,
@@ -33,16 +34,19 @@ USAGE = Usage(input_tokens=2000, output_tokens=100, cached_tokens=1500)
 
 
 class FakeMaterials(Materials):
-    """素材 ID 就是文件内容。关闭 gate 时下载停住，视频保持处理中。"""
+    """素材 ID 就是文件内容。关闭 gate 时下载停住，视频保持处理中；missing 时原视频已不在。"""
 
     def __init__(self) -> None:
         self.downloads = 0
+        self.missing = False
         self.gate = asyncio.Event()
         self.gate.set()
 
     async def download(self, material: Material, target: Path) -> None:
         self.downloads += 1
         await self.gate.wait()
+        if self.missing:
+            raise MaterialMissing("原视频已不在，需要重新下载")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(material.id.encode())
 
@@ -61,11 +65,13 @@ class FakeMedia(Media):
         return MediaInfo(duration=30, has_audio=self.has_audio)
 
     async def extract_frames(self, source: Path, target: Path) -> int:
+        assert source.is_file()
         for index in range(self.frame_count):
             (target / f"{index:03d}.jpg").write_bytes(b"jpg")
         return self.frame_count
 
     async def extract_audio(self, source: Path, target: Path) -> list[int]:
+        assert source.is_file()
         for index in range(self.segments):
             (target / f"{index:03d}.mp3").write_bytes(b"mp3")
         return list(range(self.segments))
@@ -149,6 +155,7 @@ class Setup:
         ai: FakeAi | None = None,
         media: Media | None = None,
         retention: timedelta = timedelta(hours=1),
+        failed_retention: timedelta = timedelta(hours=1),
         retry: RetryPolicy = NO_RETRY,
     ) -> None:
         self.database = database
@@ -165,6 +172,7 @@ class Setup:
             retry,
             timedelta(seconds=5),
             retention,
+            failed_retention,
         )
 
     def worker(self, *, admission_factor: float = 10, backlog: int = 10) -> Worker:

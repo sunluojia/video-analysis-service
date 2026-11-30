@@ -7,6 +7,7 @@ import pytest
 
 from video_analysis.integrations.scheduler.client import SchedulerClient
 from video_analysis.modules.analysis.job.models import Material
+from video_analysis.modules.scheduling.execution.ports import MaterialMissing
 
 CONTENT = b"0123456789" * 100
 
@@ -53,6 +54,14 @@ async def test_mismatched_download_is_discarded(tmp_path):
 
     assert not target.exists()
     assert not (tmp_path / "source.part").exists()
+
+
+async def test_material_the_scheduler_no_longer_has_is_reported_missing(tmp_path):
+    transport = httpx.MockTransport(lambda _: httpx.Response(404, json={"detail": "已清理"}))
+    client = SchedulerClient("http://scheduler", "token", transport)
+
+    with pytest.raises(MaterialMissing):
+        await client.download(material(), tmp_path / "source")
 
 
 async def test_registration_keeps_trying_until_the_scheduler_is_up():

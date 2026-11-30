@@ -55,6 +55,16 @@ docker compose -f deployment/compose.yaml up -d --build
 
 compose 自带 PostgreSQL 和 Redis，便于单独运行；和调度中心一起部署时，把 `deployment/compose.yaml` 里的 `VA_REDIS_URL` 改为调度中心使用的 Redis。compose 里写的数据库和 Redis 地址会覆盖 `.env`（`.env` 里是源码运行用的本机地址），改 `.env` 不起作用。API 发布在 8000 端口供调度中心经局域网访问，`VA_PUBLIC_URL` 设为调度中心能访问到的地址。
 
+### 与爬取程序同机部署
+
+爬取程序和分析服务放在同一台服务器、调度中心在别处（例如本地电脑经内网穿透访问）时，让视频只留在服务器上：
+
+1. 两边设置同一个共用素材目录：分析服务 `VA_MATERIAL_DIR`，爬取程序 `VC_MATERIAL_DIR`。爬取程序把视频放进去，只向调度中心报告大小和 SHA-256；分析服务从目录里取走，不经调度中心中转。
+2. 爬取程序开启预抽取（`VC_PREEXTRACT_MEDIA=true`）：下载完马上抽帧、切音频、打包，原视频随即删除。
+3. 磁盘小时设 `VA_ARTIFACT_RETENTION_HOURS=0`、`VA_FAILED_ARTIFACT_RETENTION_HOURS=168`：分析完成就删图片和音频，失败的留 7 天给补跑复用。
+
+原视频不在了（用完已删或过期清理）时，任务以 `material_missing` 失败，调度中心自动重新下载，不需要人工处理。共用目录、工作目录和爬取程序的下载目录须在同一个挂载点上；用 Docker 时把同一个宿主机目录挂进两个容器，再分别指向其中的子目录。
+
 ## 首次使用
 
 经调度中心的 AI 配置页面（或直接调用 `/api/ai/*` 接口）：
