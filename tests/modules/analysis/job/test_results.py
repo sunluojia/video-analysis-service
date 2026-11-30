@@ -290,9 +290,9 @@ def test_child_detection_adds_age_and_omits_separate_counts(label: str) -> None:
 
 def test_recognition_prompt_and_schema_use_the_same_people_evidence() -> None:
     prompt = BUILTIN_PROMPTS[TaskKind.RECOGNIZE]
-    assert "成人背影、无清晰人脸的躯干不计数" in prompt
+    assert "成人背影和无清晰人脸的躯干不计数" in prompt
     assert "小孩身形或背影用 child_body" in prompt
-    assert "不可辨认的局部躯干不计数" in prompt
+    assert "无法辨认人物的局部躯干时不计数" in prompt
     assert '"views": []' in prompt
     schema = Recognition.model_json_schema()["$defs"]
     assert schema["PersonFrameView"]["enum"] == ["face", "child_body"]
@@ -310,11 +310,11 @@ def test_people_schema_rejects_unsupported_views(view: str) -> None:
 def test_summary_prompt_describes_a_delete_only_candidate_decision() -> None:
     prompt = BUILTIN_PROMPTS[TaskKind.SUMMARIZE]
     assert "从 0 开始编号的候选标签列表" in prompt
-    assert "默认全部保留" in prompt
+    assert "只做减法，只引用输入编号" in prompt
     assert "严禁新增、改写" in prompt
     assert "{drop_id, keep_id}" in prompt
     assert '"redundant_drops": [], "noise_topic_ids": []' in prompt
-    assert "只有带 # 或 ＃ 的噪声话题才能填入 noise_topic_ids" in prompt
+    assert "noise_topic_ids 仅填带 # 或 ＃ 的噪声候选编号" in prompt
     assert "5～15" not in prompt
     assert "场景只保留具体类别" not in prompt
     assert all(
