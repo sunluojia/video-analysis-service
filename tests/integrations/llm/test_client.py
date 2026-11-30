@@ -1,6 +1,8 @@
 import json
 import logging
 from dataclasses import replace
+from pathlib import Path
+from typing import Any
 from unittest.mock import AsyncMock, sentinel
 from uuid import uuid4
 
@@ -8,11 +10,13 @@ import httpx
 import pytest
 from langchain_openai import ChatOpenAI
 from openai import InternalServerError, RateLimitError
+from pydantic import SecretStr, ValidationError
 
 from video_analysis.integrations.llm import langchain_client
 from video_analysis.integrations.llm.langchain_client import LangChainAi
 from video_analysis.modules.ai.call.models import BAILIAN_EXPLICIT_CACHE, AiProfile, Usage
-from video_analysis.modules.analysis.job.results import CreatorTags, Listening, Recognition
+from video_analysis.modules.analysis.job.results import Listening, Recognition
+from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
     InvalidAudio,
@@ -36,56 +40,68 @@ def listen_profile(base_url: str) -> AiProfile:
     )
 
 
-async def test_summary_receives_product_evidence_and_separate_published_topics(monkeypatch):
-    video = Recognition.model_validate(
-        {
-            "tags": ["卫衣", "产品展示", "#卫衣"],
-            "summary": "展示卫衣吊牌",
-            "products": [
-                {
-                    "name": "卫衣",
-                    "evidence": "吊牌可见",
-                    "frame_indices": [0],
-                    "sizes": [{"value": "XL", "evidence": "吊牌标注 XL"}],
-                }
-            ],
-            "topic_translations": [{"topic": "#hoodie", "translation": "卫衣"}],
+@pytest.mark.parametrize(
+    ("arguments", "error"),
+    [
+        ('{"noise_topic_ids":[1]}', None),
+        ('{"noise_topic_ids":["1"]}', "int_type"),
+        ('{"tags":["凭空新增"]}', "extra_forbidden"),
+    ],
+)
+async def test_summary_uses_numbered_candidates_and_validates_decision_structure(
+    monkeypatch: pytest.MonkeyPatch, arguments: str, error: str | None
+) -> None:
+    profile = listen_profile("http://test/v1")
+
+    def respond(request: httpx.Request) -> httpx.Response:
+        payload = json.loads(request.content)
+        message = payload["messages"][-1]
+        assert message["role"] == "user"
+        [block] = message["content"]
+        assert (block["type"], block["text"]) == ("text", "0: 动物出镜\n1: #推荐")
+        tool = payload["tools"][0]["function"]
+        assert tool["name"] == "SummaryDecision"
+        assert set(tool["parameters"]["properties"]) == {"redundant_drops", "noise_topic_ids"}
+        tool_call = {
+            "id": "call_1",
+            "type": "function",
+            "function": {"name": tool["name"], "arguments": arguments},
         }
-    )
-    ask = AsyncMock(return_value=Answer(CreatorTags(tags=["卫衣", "卫衣XL码"])))
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "choices": [
+                    {
+                        "index": 0,
+                        "finish_reason": "tool_calls",
+                        "message": {"role": "assistant", "tool_calls": [tool_call]},
+                    }
+                ],
+            },
+        )
+
     client = LangChainAi()
-    monkeypatch.setattr(client, "_ask", ask)
-
-    await client.summarize(sentinel.profile, [video])
-
-    [payload] = json.loads(ask.call_args.args[2]["text"])
-    assert payload == {**video.model_dump(mode="json"), "tags": ["卫衣", "产品展示"]}
-    assert video.tags == ["卫衣", "产品展示", "#卫衣"]
-
-
-async def test_summary_receives_identity_from_recognition_tags_and_published_topics(monkeypatch):
-    video = Recognition.model_validate(
-        {
-            "tags": ["#宝妈", "#拉丁裔", "#推荐"],
-            "summary": "",
-            "topic_translations": [
-                {"topic": "#latina", "translation": "拉丁裔"},
-                {"topic": "#fyp", "translation": "推荐"},
-            ],
-        }
-    )
-    ask = AsyncMock(return_value=Answer(CreatorTags(tags=["拉丁裔", "#宝妈"])))
-    client = LangChainAi()
-    monkeypatch.setattr(client, "_ask", ask)
-
-    result = (await client.summarize(sentinel.profile, [video])).value
-
-    [payload] = json.loads(ask.call_args.args[2]["text"])
-    assert payload == {**video.model_dump(mode="json"), "tags": ["#宝妈"]}
-    assert result.tags == ["拉丁裔", "#宝妈"]
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        model = ChatOpenAI(
+            model=profile.model,
+            api_key=SecretStr("test-key"),
+            base_url=profile.base_url,
+            http_async_client=http_client,
+        )
+        monkeypatch.setattr(client, "_model", lambda _: model)
+        if error:
+            with pytest.raises(ValidationError, match=error):
+                await client.summarize(profile, ["动物出镜", "#推荐"])
+        else:
+            assert await client.summarize(profile, ["动物出镜", "#推荐"]) == Answer(
+                SummaryDecision(noise_topic_ids=[1])
+            )
 
 
-async def test_recognition_keeps_only_appearance_observations_with_a_frame(tmp_path, monkeypatch):
+async def test_recognition_keeps_only_appearance_observations_with_a_frame(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     frame = tmp_path / "frame.jpg"
     frame.write_bytes(b"frame")
     observations = [
@@ -93,7 +109,7 @@ async def test_recognition_keeps_only_appearance_observations_with_a_frame(tmp_p
         {"frame_index": 1, "age_group": "55岁+", "evidence": "帧序号超出输入"},
         {"frame_index": 0, "evidence": "没有可判断的属性"},
     ]
-    response = Recognition(tags=[], summary="", appearances=observations)
+    response = Recognition.model_validate({"tags": [], "summary": "", "appearances": observations})
     client = LangChainAi()
     monkeypatch.setattr(client, "_ask", AsyncMock(return_value=Answer(response)))
     material = VideoMaterial([frame], Listening(sounds=[]), "", [])
@@ -102,27 +118,6 @@ async def test_recognition_keeps_only_appearance_observations_with_a_frame(tmp_p
 
     assert len(result.appearances) == 1
     assert result.appearance_tags() == ["白肤色"]
-
-
-async def test_summary_keeps_observed_appearances_without_video_durations(monkeypatch):
-    client = LangChainAi()
-    response = CreatorTags(tags=["生活记录", "白肤色", "白肤色", "55岁+", "视频时长99秒"])
-    monkeypatch.setattr(client, "_ask", AsyncMock(return_value=Answer(response)))
-    old = Recognition(tags=["白肤色", "偏白肤色"], summary="")
-    new = Recognition.model_validate(
-        {
-            "tags": ["白肤色", "视频时长12.5秒"],
-            "summary": "",
-            "appearances": [
-                {"frame_index": 0, "age_group": "25-34岁", "evidence": "清楚的正脸"},
-            ],
-        }
-    )
-
-    later = Recognition(tags=[], summary="")
-    summary = (await client.summarize(sentinel.profile, [old, new, later])).value
-
-    assert summary.tags == ["生活记录", "白肤色", "偏白肤色", "25-34岁"]
 
 
 @pytest.mark.parametrize(
@@ -137,8 +132,8 @@ async def test_summary_keeps_observed_appearances_without_video_durations(monkey
     ],
 )
 async def test_listen_sends_the_audio_format_expected_by_each_endpoint(
-    tmp_path, monkeypatch, base_url, data, audio_format
-):
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, base_url: str, data: str, audio_format: str
+) -> None:
     audio = tmp_path / "audio.mp3"
     audio.write_bytes(b"ID3")
     profile = replace(
@@ -181,7 +176,7 @@ async def test_listen_sends_the_audio_format_expected_by_each_endpoint(
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
         model = ChatOpenAI(
             model=profile.model,
-            api_key="test-key",
+            api_key=SecretStr("test-key"),
             base_url=base_url,
             http_async_client=http_client,
             max_retries=0,
@@ -194,8 +189,11 @@ async def test_listen_sends_the_audio_format_expected_by_each_endpoint(
 
 @pytest.mark.parametrize("explicit_cache", [False, True], ids=["switched-off", "default"])
 async def test_bailian_uses_a_stable_prefix_and_reports_stream_usage(
-    tmp_path, monkeypatch, caplog, explicit_cache
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    explicit_cache: bool,
+) -> None:
     profile = replace(
         listen_profile("https://dashscope.aliyuncs.com/compatible-mode/v1"),
         model="qwen3.8-flash",
@@ -226,7 +224,7 @@ async def test_bailian_uses_a_stable_prefix_and_reports_stream_usage(
             "total_tokens": 3220,
             "prompt_tokens_details": {"cached_tokens": 0 if len(calls) == 1 else 2048},
         }
-        chunks = [
+        chunks: list[dict[str, object]] = [
             {
                 "choices": [
                     {
@@ -248,9 +246,9 @@ async def test_bailian_uses_a_stable_prefix_and_reports_stream_usage(
     client = LangChainAi()
     async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
 
-        def init_model(model, *, model_provider, **options):
+        def init_model(model: str, *, model_provider: str, **options: Any) -> ChatOpenAI:
             return ChatOpenAI(
-                model=model, api_key="test-key", http_async_client=http_client, **options
+                model=model, api_key=SecretStr("test-key"), http_async_client=http_client, **options
             )
 
         monkeypatch.setattr(langchain_client, "init_chat_model", init_model)
@@ -293,8 +291,13 @@ async def test_bailian_uses_a_stable_prefix_and_reports_stream_usage(
     ],
 )
 async def test_listen_classifies_only_invalid_audio_400_as_recoverable(
-    tmp_path, monkeypatch, status, code, message, error_type
-):
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    code: str,
+    message: str,
+    error_type: type[Exception],
+) -> None:
     audio = tmp_path / "audio.mp3"
     audio.write_bytes(b"ID3")
     profile = listen_profile("https://dashscope.aliyuncs.com/compatible-mode/v1")
@@ -304,7 +307,7 @@ async def test_listen_classifies_only_invalid_audio_400_as_recoverable(
     async with httpx.AsyncClient(transport=transport) as http_client:
         model = ChatOpenAI(
             model=profile.model,
-            api_key="test-key",
+            api_key=SecretStr("test-key"),
             base_url=profile.base_url,
             http_async_client=http_client,
             max_retries=0,

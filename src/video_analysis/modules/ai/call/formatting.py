@@ -26,15 +26,8 @@ def filter_frame_evidence(recognition: Recognition, frame_count: int) -> None:
     ]
 
 
-def summary_prompt(videos: Sequence[Recognition]) -> str:
-    results = []
-    for video in videos:
-        row = video.model_dump(mode="json")
-        # 作者话题通过带原文的字段传入，避免重复计入展示列表里的译文。
-        topic_tags = set(video.published_topic_tags())
-        row["tags"] = [tag for tag in video.tags_with_people_evidence() if tag not in topic_tags]
-        results.append(row)
-    return _json(results)
+def summary_prompt(candidates: Sequence[str]) -> str:
+    return "\n".join(f"{index}: {tag}" for index, tag in enumerate(candidates))
 
 
 def _json(value: object) -> str:

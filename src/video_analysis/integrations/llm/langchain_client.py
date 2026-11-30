@@ -9,7 +9,6 @@ import json
 import logging
 import os
 from collections.abc import Sequence
-from dataclasses import replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -22,6 +21,7 @@ from langchain_core.messages.content import (
     create_image_block,
     create_text_block,
 )
+from langchain_core.utils.function_calling import convert_to_openai_tool
 from openai import APIStatusError
 from pydantic import BaseModel
 
@@ -36,7 +36,8 @@ from video_analysis.modules.ai.call.models import (
     AiProfile,
     Usage,
 )
-from video_analysis.modules.analysis.job.results import CreatorTags, Listening, Recognition
+from video_analysis.modules.analysis.job.results import Listening, Recognition
+from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
     InvalidAudio,
@@ -52,7 +53,7 @@ log = logging.getLogger(__name__)
 
 class LangChainAi:
     def __init__(self) -> None:
-        self._models: dict[tuple, BaseChatModel] = {}
+        self._models: dict[tuple[str | None, ...], BaseChatModel] = {}
 
     async def listen(self, profile: AiProfile, audio: Path) -> Answer[Listening]:
         encoded = _base64(await asyncio.to_thread(audio.read_bytes))
@@ -80,17 +81,21 @@ class LangChainAi:
         return answer
 
     async def summarize(
-        self, profile: AiProfile, videos: Sequence[Recognition]
-    ) -> Answer[CreatorTags]:
-        answer = await self._ask(profile, CreatorTags, create_text_block(summary_prompt(videos)))
-        return replace(answer, value=answer.value.with_observed_tags(videos))
+        self, profile: AiProfile, candidates: Sequence[str]
+    ) -> Answer[SummaryDecision]:
+        return await self._ask(
+            profile, SummaryDecision, create_text_block(summary_prompt(candidates))
+        )
 
     async def _ask[T: BaseModel](
         self, profile: AiProfile, schema: type[T], *blocks: ContentBlock | dict[str, Any]
     ) -> Answer[T]:
         # Pydantic 定义字段结构，系统提示词定义业务判断；所选模型需支持工具调用。
+        # 汇总保留工具的原始参数，在解析时拒绝旧标签字段和非整数编号。
+        summary = schema is SummaryDecision
+        tool = convert_to_openai_tool(schema) if summary else schema
         model = self._model(profile).with_structured_output(
-            schema, method="function_calling", include_raw=True
+            tool, method="function_calling", include_raw=True
         )
         explicit_cache = (
             _is_bailian_openai(profile)
@@ -125,6 +130,7 @@ class LangChainAi:
                         raise InvalidAudio(message) from error
                 raise Rejected(message) from error
             raise
+        assert isinstance(answer, dict)
         raw, usage = answer["raw"], None
         if isinstance(raw, AIMessage) and (metadata := raw.usage_metadata):
             usage = Usage(
@@ -142,9 +148,12 @@ class LangChainAi:
                 usage.input_tokens,
                 usage.cached_tokens,
             )
-        if error := answer["parsing_error"]:
-            raise error
-        return Answer(schema.model_validate(answer["parsed"]), usage)
+        if parsing_error := answer["parsing_error"]:
+            raise parsing_error
+        value = schema.model_validate(
+            answer["parsed"], strict=True if summary else None, extra="forbid" if summary else None
+        )
+        return Answer(value, usage)
 
     def _model(self, profile: AiProfile) -> BaseChatModel:
         options: dict[str, Any] = profile.model_params

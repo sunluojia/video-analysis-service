@@ -130,5 +130,11 @@ class UpstreamService:
             for task in previous:
                 await self._tasks.delete(task)
             job.restart(message.run, values, now)
-        self._tasks.add(Task(first, job.id))
+        if isinstance(message, SummarizeCreator) and not message.candidates():
+            job.complete_summary([], now)
+            await self.report_skipped(
+                job, first, "没有可汇总的标签", now, worker=None, retry_generation=0
+            )
+        else:
+            self._tasks.add(Task(first, job.id))
         await self.report_job(job, now)

@@ -8,6 +8,14 @@ from enum import StrEnum
 
 from pydantic import BaseModel, Field, field_validator
 
+from video_analysis.modules.analysis.job.tag_rules import (
+    PersonFrameView,
+    apply_child_rules,
+    build_summary_candidates,
+    is_disallowed_tag,
+    project_people_tags,
+)
+
 
 class Sound(StrEnum):
     SPEECH = "speech"
@@ -127,13 +135,8 @@ class SkinTone(StrEnum):
 
 _AGE = re.compile(r"\d+(?:-\d+)?岁(?:\+|左右|以上|以下|及以上|及以下)?")
 _TOPIC_PREFIXES = ("#", "＃")
-_BODY_ONLY = "仅肢体出镜"
-_FACE = "人脸出镜"
-_NO_PERSON = "无人出镜"
-_SCREEN_TAGS = {_BODY_ONLY, _FACE, _NO_PERSON}
-_SCREEN_COUNT = re.compile(r"有?([1-9][0-9]*|多)人出镜")
 _TAG_ALIASES = {
-    "肢体出镜": _BODY_ONLY,
+    "肢体出镜": "仅肢体出镜",
     "男性呈现": "男性",
     "女性呈现": "女性",
     "中性呈现": "中性",
@@ -160,7 +163,6 @@ _NEGATIVE_PREFIXES = (
     "待确认",
 )
 _BUSINESS_ABSENCE_TAGS = {"无人出镜", "无口播"}
-_GENERIC_SCENE = re.compile(r"其[他它](?:室[内外]|户外)?")
 DURATION_PREFIX = "视频时长"
 """不统计时长：模型给出的时长标签一律丢掉。"""
 
@@ -185,31 +187,25 @@ class Appearance(BaseModel):
         return (value.strip() or None) if isinstance(value, str) else value
 
 
-class PersonView(StrEnum):
-    FACE = "face"
-    HEAD = "head"
-    UPPER_BODY = "upper_body"
-    BACK_VIEW = "back_view"
-
-
 class PeopleInFrame(BaseModel):
-    frame_index: int | None = Field(None, description="可辨认人数最多的可靠画面序号，从 0 开始")
-    views: list[PersonView] = Field(
-        description="同一帧每个可辨认人物记录一次：face 清晰人脸、head 清晰头部、"
-        "upper_body 清晰可辨的人物上半身、back_view 明显可辨的人物背影。"
-        "仅见手脚、四肢或不可辨认的局部躯干不计入；无可计数人物时返回空列表。"
+    frame_index: int | None = Field(
+        default=None, description="可计数人数最多的可靠画面序号，从 0 开始"
+    )
+    views: list[PersonFrameView] = Field(
+        description="同一帧每人只记一次。face 表示清晰人脸。"
+        "child_body 表示未露脸但清晰可辨的真人小孩身形或背影。成人只凭清晰人脸计数。"
     )
     count_uncertain: bool = Field(
-        False, description="仅当该帧明确可辨认至少两人，但无法可靠数清全部人数时为 true"
+        default=False, description="仅当该帧明确可计数至少两人，但无法可靠数清全部人数时为 true"
     )
 
 
 class Recognition(BaseModel):
     tags: list[str] = Field(
-        description="有画面或声音依据的视频标签，不照搬发布话题；出镜人数标签由 people 生成"
+        description="有画面或声音依据的视频标签，不照搬发布话题。人脸出镜和人数标签由 people 生成"
     )
     people: PeopleInFrame | None = Field(
-        None, description="每次识别都返回同帧的可辨认人物证据，无可计数人物时返回空 views"
+        default=None, description="每次识别都返回同帧的可计数人物证据，无可计数人物时返回空 views"
     )
     appearances: list[Appearance] = Field(
         default_factory=list,
@@ -258,109 +254,70 @@ class Recognition(BaseModel):
 
     def filter_people_evidence(self, frame_count: int) -> None:
         people = self.people
-        if people is None or not people.views:
-            return
-        valid_frame = people.frame_index is not None and 0 <= people.frame_index < frame_count
-        # 单独的 upper_body 与仅肢体标签冲突时，这帧没有足够的可辨认证据来计数。
-        ambiguous_body = all(view == PersonView.UPPER_BODY for view in people.views) and any(
-            _normalize_tag(tag) == _BODY_ONLY for tag in self.tags
-        )
-        if not valid_frame or ambiguous_body:
+        if (
+            people
+            and people.views
+            and (people.frame_index is None or not 0 <= people.frame_index < frame_count)
+        ):
             self.people = PeopleInFrame(views=[])
 
     def tags_with_people_evidence(self) -> list[str]:
-        """根据同帧证据生成出镜人数；早期结果只保留没有状态冲突的人数。"""
-        tags = [tag for value in self.tags if (tag := _normalize_tag(value))]
-        if self.people is None:
-            if _FACE in tags:
-                return [tag for tag in tags if tag != _BODY_ONLY]
-            if _BODY_ONLY in tags or _NO_PERSON in tags:
-                return [tag for tag in tags if not _SCREEN_COUNT.fullmatch(tag)]
-            return tags
-
-        tags = [tag for tag in tags if not _SCREEN_COUNT.fullmatch(tag)]
-        if not self.people.views or self.people.frame_index is None or self.people.frame_index < 0:
-            return [tag for tag in tags if tag != _FACE]
-
-        tags = [tag for tag in tags if tag not in {_BODY_ONLY, _NO_PERSON}]
-        if PersonView.FACE in self.people.views and _FACE not in tags:
-            tags.append(_FACE)
-        count = len(self.people.views)
-        tags.append("多人出镜" if self.people.count_uncertain and count >= 2 else f"{count}人出镜")
-        return tags
+        """出镜人数和人脸标签由同帧证据生成。"""
+        people = self.people
+        people_tags = (
+            project_people_tags(people.views, people.count_uncertain)
+            if people and people.frame_index is not None and people.frame_index >= 0
+            else []
+        )
+        replaced = {"人脸出镜"}
+        if people_tags:
+            replaced.update(("仅肢体出镜", "无人出镜"))
+        tags = [
+            tag
+            for value in self.tags
+            if (tag := _normalize_tag(value)) and tag not in replaced and not _is_people_count(tag)
+        ]
+        return [*tags, *people_tags]
 
     def display_tags(self, listening: Listening) -> list[str]:
-        """使用独立听音结论，作者话题放在最后。"""
-        tags = []
-        topics = []
-        for tag in self.tags_with_people_evidence():
-            if tag.startswith(_TOPIC_PREFIXES):
-                topics.append(tag)
-            elif (
-                tag not in _SOUND_LABELS.values()
-                and not _size_label(tag)
-                and not _is_appearance(tag)  # 年龄段和肤色统一由 appearance_tags 给出
-            ):
-                tags.append(tag)
+        """合并识别、外观、商品和独立听音结论，作者话题放在最后。"""
+        tags = [
+            tag
+            for tag in self.tags_with_people_evidence()
+            if tag not in _SOUND_LABELS.values()
+            and not _size_label(tag)
+            and not _is_appearance(tag)
+        ]
         tags.extend(self.appearance_tags())
         for product in self.products:
-            if name := _normalize_tag(product.name):
+            if (name := _normalize_tag(product.name)) and not is_disallowed_tag(name):
                 tags.append(name)
-                for size in product.sizes:
-                    if label := _size_label(size.value):
-                        tags.append(f"{name}{label}")
+                tags.extend(
+                    f"{name}{label}" for size in product.sizes if (label := _size_label(size.value))
+                )
         for sound, label in _SOUND_LABELS.items():
             if sound in listening.sounds:
                 tags.append(label)
                 break
-        topics.extend(
-            tag for value in self.published_topic_tags() if (tag := _normalize_tag(value))
-        )
-        return list(dict.fromkeys([*tags, *topics]))
-
-
-class CreatorTags(BaseModel):
-    tags: list[str] = Field(
-        description="对各视频标签语义去重；出镜人数只保留单条视频支持的人数，不跨视频相加"
-    )
-
-    def with_observed_tags(self, videos: Sequence[Recognition]) -> "CreatorTags":
-        """保留有来源的出镜人数，并补齐各视频实际观察到的年龄段和肤色。"""
-        observed = dict.fromkeys(tag for video in videos for tag in video.appearance_tags())
-        screen_counts = {
-            tag
-            for video in videos
-            for tag in video.tags_with_people_evidence()
-            if _SCREEN_COUNT.fullmatch(tag)
-        }
-        if len(screen_counts - {"1人出镜", "多人出镜"}) >= 2:
-            screen_counts.add("多人出镜")
-        tags = [
-            tag
-            for value in self.tags
-            if (tag := _normalize_tag(value))
-            and (not _is_appearance(tag) or tag in observed)
-            and (not _SCREEN_COUNT.fullmatch(tag) or tag in screen_counts)
-        ]
-        return self.model_copy(update={"tags": list(dict.fromkeys([*tags, *observed]))})
+        tags.extend(self.published_topic_tags())
+        return build_summary_candidates([apply_child_rules(tags)])
 
 
 def _normalize_tag(value: str) -> str | None:
-    """规范历史标签写法，并移除否定、无结论、泛场景和白名单外的出镜标签。"""
+    """规范标签写法，去掉时长及没有明确结论的识别标签。"""
     value = value.strip()
     prefix = value[:1] if value.startswith(_TOPIC_PREFIXES) else ""
     tag = value[len(prefix) :].strip()
     tag = _TAG_ALIASES.get(tag, tag)
-    if not tag or tag.startswith(DURATION_PREFIX) or _GENERIC_SCENE.fullmatch(tag):
+    if not tag or tag.startswith(DURATION_PREFIX):
         return None
     if tag.startswith(_NEGATIVE_PREFIXES) and tag not in _BUSINESS_ABSENCE_TAGS:
         return None
-    if tag.endswith("出镜") and tag not in _SCREEN_TAGS:
-        if count := _SCREEN_COUNT.fullmatch(tag):
-            tag = f"{count[1]}人出镜"
-        else:
-            return None
     return prefix + tag
+
+
+def _is_people_count(tag: str) -> bool:
+    return not tag.startswith(_TOPIC_PREFIXES) and tag != "无人出镜" and tag.endswith("人出镜")
 
 
 def _is_appearance(tag: str) -> bool:

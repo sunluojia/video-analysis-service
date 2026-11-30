@@ -3,13 +3,15 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Collection, Sequ
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from pathlib import Path
+from typing import Any
 from uuid import uuid4
 
 from video_analysis.core.database.engine import Database
 from video_analysis.core.storage.workspace import Workspace
 from video_analysis.modules.ai.call.models import AiProfile, Usage
 from video_analysis.modules.analysis.job.models import Material, MediaInfo
-from video_analysis.modules.analysis.job.results import CreatorTags, Listening, Recognition, Sound
+from video_analysis.modules.analysis.job.results import Listening, Recognition, Sound
+from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
 from video_analysis.modules.scheduling.execution.pipeline import Pipeline
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
@@ -71,13 +73,21 @@ class FakeAi(VideoAi):
     关闭 gate 时请求停在模型里，用来让在途请求保持占用额度。rejected 里的描述会被模型拒绝。
     """
 
-    def __init__(self, *, slow: Collection[str] = (), rejected: Collection[str] = ()) -> None:
+    def __init__(
+        self,
+        *,
+        slow: Collection[str] = (),
+        rejected: Collection[str] = (),
+        summary_decision: SummaryDecision | None = None,
+    ) -> None:
         self.slow = set(slow)
         self.rejected = set(rejected)
         self.gate = asyncio.Event()
         self.gate.set()
         self.models: list[str] = []
         self.prompts: list[str] = []
+        self.summary_candidates: list[list[str]] = []
+        self.summary_decision = summary_decision or SummaryDecision()
         self.in_flight = 0
         self.peak = 0
 
@@ -97,10 +107,11 @@ class FakeAi(VideoAi):
         )
 
     async def summarize(
-        self, profile: AiProfile, videos: Sequence[Recognition]
-    ) -> Answer[CreatorTags]:
+        self, profile: AiProfile, candidates: Sequence[str]
+    ) -> Answer[SummaryDecision]:
         await self._call(profile)
-        return Answer(CreatorTags(tags=[tag for video in videos for tag in video.tags]), USAGE)
+        self.summary_candidates.append(list(candidates))
+        return Answer(self.summary_decision, USAGE)
 
     async def _call(self, profile: AiProfile) -> None:
         self.models.append(profile.model)
@@ -177,7 +188,7 @@ class Setup:
         )
 
     @asynccontextmanager
-    async def running(self, *, workers: int = 1, **limits) -> AsyncIterator[None]:
+    async def running(self, *, workers: int = 1, **limits: Any) -> AsyncIterator[None]:
         """运行真实的 Worker 循环。退出时放行停住的请求，停止领取并等已开始的任务结束。"""
         instances = [self.worker(**limits) for _ in range(workers)]
         loops = [asyncio.create_task(worker.run()) for worker in instances]
@@ -190,7 +201,7 @@ class Setup:
                 worker.stop()
             await asyncio.gather(*loops)
 
-    async def run_until(self, done: Callable[[], Awaitable[bool]], **limits) -> None:
+    async def run_until(self, done: Callable[[], Awaitable[bool]], **limits: Any) -> None:
         async with self.running(**limits):
             await wait_until(done)
 

@@ -1,8 +1,10 @@
 from datetime import UTC, datetime, timedelta
+from importlib import import_module
+from pathlib import Path
 from uuid import uuid4
 
 import pytest
-from pydantic import ValidationError
+from pydantic import BaseModel, ValidationError
 
 from tests.factories import video_message
 from video_analysis.modules.analysis.job.models import Job, JobKind
@@ -23,7 +25,7 @@ from video_analysis.modules.scheduling.task.models import (
 NOW = datetime(2026, 11, 17, tzinfo=UTC)
 
 
-def test_video_message_requires_a_verifiable_material():
+def test_video_message_requires_a_verifiable_material() -> None:
     payload = video_message().model_dump(mode="json")
     payload["material"]["sha256"] = "not-a-digest"
 
@@ -31,14 +33,41 @@ def test_video_message_requires_a_verifiable_material():
         AnalyzeVideo.model_validate(payload)
 
 
-def test_summary_needs_at_least_one_video():
+def test_summary_needs_at_least_one_video() -> None:
     payload = {"job_id": "s-1", "run": 1, "batch_id": "b-1", "creator_id": "c-1", "videos": []}
 
     with pytest.raises(ValidationError):
         SummarizeCreator.model_validate(payload)
 
 
-def test_stage_event_carries_the_result_only_on_success_and_retry_time_only_on_retry():
+def test_summary_wire_payload_round_trips_between_repositories(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    scheduler_source = Path(__file__).resolve().parents[5] / "video-scheduler-center/backend/src"
+    if not scheduler_source.is_dir():
+        pytest.skip("跨仓汇总消息测试需要同一工作区中的调度中心源码")
+    monkeypatch.syspath_prepend(str(scheduler_source))
+    scheduler_module = import_module("scheduler_center.modules.analysis.messages")
+    scheduler_summary: type[BaseModel] = scheduler_module.SummarizeCreator
+    payload = {
+        "job_id": str(uuid4()),
+        "run": 3,
+        "batch_id": str(uuid4()),
+        "creator_id": str(uuid4()),
+        "ai_batch_mode": True,
+        "videos": [
+            {"job_id": str(uuid4()), "run": 2, "tags": ["动物出镜", "滤镜", "#ASMR"]},
+            {"job_id": str(uuid4()), "run": 1, "tags": []},
+        ],
+    }
+
+    sent = scheduler_summary.model_validate(payload)
+    received = SummarizeCreator.model_validate_json(sent.model_dump_json())
+    assert received.model_dump(mode="json") == payload
+    assert scheduler_summary.model_validate_json(received.model_dump_json()) == sent
+
+
+def test_stage_event_carries_the_result_only_on_success_and_retry_time_only_on_retry() -> None:
     job = Job(JobKind.VIDEO, "j-1", 2, "b-1", "c-1", {})
     task = Task(TaskKind.FETCH, job.id)
     task.start(NOW, timedelta(minutes=1))
@@ -62,7 +91,7 @@ def test_stage_event_carries_the_result_only_on_success_and_retry_time_only_on_r
     )
 
 
-def test_event_factories_serialize_executor_attempt_and_retry_generation():
+def test_event_factories_serialize_executor_attempt_and_retry_generation() -> None:
     job = Job(JobKind.VIDEO, "j-1", 2, "b-1", "c-1", {})
     task = Task(TaskKind.FETCH, job.id, retry_generation=3)
     task.start(NOW, timedelta(minutes=1))
@@ -83,7 +112,7 @@ def test_event_factories_serialize_executor_attempt_and_retry_generation():
         assert payload["retry_generation"] == 3
 
 
-def test_legacy_events_can_be_read_without_executor_fields():
+def test_legacy_events_can_be_read_without_executor_fields() -> None:
     job = Job(JobKind.VIDEO, "j-1", 2, "b-1", "c-1", {})
     task = Task(TaskKind.FETCH, job.id)
     task.start(NOW, timedelta(minutes=1))

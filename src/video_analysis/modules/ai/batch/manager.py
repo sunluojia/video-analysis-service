@@ -4,6 +4,8 @@ from collections.abc import Callable
 from contextlib import suppress
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
+from pathlib import Path
+from typing import Any
 from uuid import UUID, uuid4
 
 from openai import NotFoundError
@@ -127,6 +129,10 @@ class BatchManager:
         for task in candidates:
             try:
                 material = await self._pipeline.prepare_ai(task)
+                assert not isinstance(material, Path)
+                if material == []:
+                    fallbacks.append(task.id)
+                    continue
                 line = await asyncio.to_thread(
                     build_line, str(uuid4()), profile, kind, material, self._limits.max_bytes
                 )
@@ -265,6 +271,7 @@ class BatchManager:
         deadline = job.created_at + (LEASE if job.remote_batch_id else SUBMIT_LOOKUP_LIMIT)
         try:
             async with self._client(job.profile) as client:
+                remote: Batch | None
                 if job.remote_batch_id:
                     remote = await client.retrieve(job.remote_batch_id)
                 else:
@@ -301,8 +308,8 @@ class BatchManager:
         await self._settle(job, rows, self._missing_result(remote), line_errors=line_errors)
 
     @staticmethod
-    async def _download_results(client: BatchClient, remote: Batch) -> dict[str, dict]:
-        rows = {}
+    async def _download_results(client: BatchClient, remote: Batch) -> dict[str, dict[str, Any]]:
+        rows: dict[str, dict[str, Any]] = {}
         for file_id in (remote.error_file_id, remote.output_file_id):
             if file_id:
                 try:
@@ -341,7 +348,7 @@ class BatchManager:
     async def _settle(
         self,
         job: BatchJob,
-        rows: dict[str, dict],
+        rows: dict[str, dict[str, Any]],
         missing: Exception,
         *,
         line_errors: dict[int, Exception] | None = None,
@@ -355,15 +362,18 @@ class BatchManager:
             row = rows.get(item.custom_id)
             failure = (line_errors or {}).get(item.line_number, missing)
             result = parse_result(job.task_kind, row) if row is not None else failure
-            error = str(result) if isinstance(result, Exception) else None
+            error = None
             if task is None or task.lease_id != item.lease_id:
                 status = "superseded"
             elif task.status == TaskStatus.RUNNING:
-                settled = await self._pipeline.settle_batch(task, profile, result, item.frame_count)
+                settled, error = await self._pipeline.settle_batch(
+                    task, profile, result, item.frame_count
+                )
                 status = ("failed" if error else "succeeded") if settled else "superseded"
             else:
                 # The pipeline may have committed just before a previous poller stopped.
                 status = "succeeded" if task.status == TaskStatus.SUCCEEDED else "failed"
+                error = task.error
             async with self._database.transaction() as session:
                 saved = await BatchJobRepository(session).require(BatchItem, item.custom_id)
                 saved.status = status
@@ -371,7 +381,7 @@ class BatchManager:
                 saved.finished_at = utcnow()
         await self._update(job.id, finished_at=utcnow())
 
-    async def _update(self, job_id: UUID, **values) -> None:
+    async def _update(self, job_id: UUID, **values: object) -> None:
         async with self._database.transaction() as session:
             job = await BatchJobRepository(session).require(BatchJob, job_id)
             for key, value in values.items():

@@ -5,12 +5,12 @@ from pydantic import BaseModel, ConfigDict, Field, ValidationError
 from video_analysis.modules.analysis.job.results import (
     Appearance,
     PeopleInFrame,
-    PersonView,
     Product,
     ProductSize,
     Recognition,
     TopicTranslation,
 )
+from video_analysis.modules.analysis.job.tag_rules import PersonFrameView
 
 _VIEW_FIELDS = ("view", "view_type", "type", "visibility", "face_visibility")
 _JSON_DECODER = json.JSONDecoder()
@@ -23,7 +23,7 @@ class RecognitionTool(Recognition):
     people: PeopleInFrame = Field(description=Recognition.model_fields["people"].description)
 
 
-def normalize_recognition(arguments: dict) -> dict:
+def normalize_recognition(arguments: dict[str, object]) -> dict[str, object]:
     """Decode Bailian's transport shapes before validating the recognition result."""
     result = {**arguments, "people": _people(arguments.get("people"))}
     if "tags" in arguments:
@@ -85,19 +85,19 @@ def _people(raw: object) -> PeopleInFrame:
                     continue
                 seen_people.add(person_id)
             views.append(view)
-        elif isinstance(entry, str) and entry in PersonView:
-            views.append(PersonView(entry))
+        elif isinstance(entry, str) and entry in PersonFrameView:
+            views.append(PersonFrameView(entry))
     return PeopleInFrame(
         frame_index=frame, views=views, count_uncertain=raw.get("count_uncertain") is True
     )
 
 
-def _object_view(entry: dict) -> PersonView | None:
+def _object_view(entry: dict[str, object]) -> PersonFrameView | None:
     declared_views = [entry.get(field) for field in _VIEW_FIELDS]
     return next(
         (
             view
-            for view in PersonView
+            for view in PersonFrameView
             if view in declared_views
             or entry.get(view) is True
             or entry.get(f"{view}_visible") is True

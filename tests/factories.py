@@ -2,6 +2,7 @@
 
 import hashlib
 from collections.abc import Awaitable, Callable
+from typing import Any
 
 from pydantic import SecretStr
 from sqlalchemy import select
@@ -14,7 +15,6 @@ from video_analysis.modules.ai.config.repository import AiConfigRepository
 from video_analysis.modules.ai.config.service import AiConfigService
 from video_analysis.modules.analysis.job.models import Job
 from video_analysis.modules.analysis.job.repository import JobRepository
-from video_analysis.modules.analysis.job.results import Recognition
 from video_analysis.modules.analysis.upstream.messages import AnalyzeVideo, SummarizeCreator
 from video_analysis.modules.analysis.upstream.service import UpstreamService
 from video_analysis.modules.scheduling.task.models import AI_KINDS
@@ -23,7 +23,7 @@ CONTENT = b"fake video"
 SERVICE_TOKEN = "test-service-token"
 
 
-def api_settings(**values) -> ApiSettings:
+def api_settings(**values: Any) -> ApiSettings:
     return ApiSettings(service_token=SecretStr(SERVICE_TOKEN), **values)
 
 
@@ -55,13 +55,19 @@ def video_message(
     )
 
 
-def summary_message(*tags: str, job_id: str = "s-1") -> SummarizeCreator:
-    videos = [
-        {"job_id": f"j-{index}", "run": 1, "recognition": Recognition(tags=[tag], summary="")}
-        for index, tag in enumerate(tags)
-    ]
+def summary_message(
+    *tags: str, job_id: str = "s-1", batch: str = "b-1", ai_batch_mode: bool | None = None
+) -> SummarizeCreator:
+    videos = [{"job_id": f"j-{index}", "run": 1, "tags": [tag]} for index, tag in enumerate(tags)]
     return SummarizeCreator.model_validate(
-        {"job_id": job_id, "run": 1, "batch_id": "b-1", "creator_id": "c-1", "videos": videos}
+        {
+            "job_id": job_id,
+            "run": 1,
+            "batch_id": batch,
+            "creator_id": "c-1",
+            "ai_batch_mode": ai_batch_mode,
+            "videos": videos,
+        }
     )
 
 
@@ -74,7 +80,9 @@ async def accept(database: Database, message: AnalyzeVideo | SummarizeCreator) -
             await upstream.accept_summary(message)
 
 
-async def configure_ai(database: Database, *, model="test-model", capacity=10, timeout=5.0) -> None:
+async def configure_ai(
+    database: Database, *, model: str = "test-model", capacity: int = 10, timeout: float = 5.0
+) -> None:
     """添加一个模型并让全部 AI 任务改用它；再次调用即切换路由。"""
     async with database.transaction() as session:
         config = AiConfigRepository(session)
@@ -91,7 +99,7 @@ async def load_job(database: Database, job_id: str = "j-1") -> Job:
         return await JobRepository(session).require_external(job_id)
 
 
-async def events(database: Database, **matching) -> list[dict]:
+async def events(database: Database, **matching: object) -> list[dict[str, Any]]:
     """写入发件箱的事件，按写入顺序；可按字段筛选。"""
     async with database.engine.connect() as connection:
         rows = await connection.execute(select(outbox.c.payload).order_by(outbox.c.id))
@@ -102,7 +110,7 @@ async def events(database: Database, **matching) -> list[dict]:
     ]
 
 
-def emitted(database: Database, **matching) -> Callable[[], Awaitable[bool]]:
+def emitted(database: Database, **matching: object) -> Callable[[], Awaitable[bool]]:
     async def found() -> bool:
         return bool(await events(database, **matching))
 

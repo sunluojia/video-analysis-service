@@ -1,6 +1,8 @@
 import asyncio
 import json
+from collections.abc import Awaitable, Callable, Sequence
 from datetime import timedelta
+from pathlib import Path
 
 import pytest
 
@@ -15,15 +17,23 @@ from tests.factories import (
 )
 from tests.modules.scheduling.execution.fakes import FakeAi, FakeMedia, Setup, in_flight, wait_until
 from video_analysis.core.common.clock import utcnow
-from video_analysis.core.storage.workspace import AUDIO_SEGMENT_INDICES
-from video_analysis.modules.ai.call.models import CallOutcome
+from video_analysis.core.database.engine import Database
+from video_analysis.core.storage.workspace import AUDIO_SEGMENT_INDICES, Workspace
+from video_analysis.modules.ai.call.models import AiProfile, CallOutcome
 from video_analysis.modules.ai.call.repository import CallRepository
 from video_analysis.modules.ai.prompt.service import PromptService
 from video_analysis.modules.analysis.batch.repository import BatchRepository
 from video_analysis.modules.analysis.job.models import JobStatus
 from video_analysis.modules.analysis.job.repository import JobRepository
+from video_analysis.modules.analysis.job.results import Listening, Recognition
+from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
 from video_analysis.modules.analysis.upstream.messages import SummarizeCreator
-from video_analysis.modules.scheduling.execution.ports import InvalidAudio, Rejected
+from video_analysis.modules.scheduling.execution.ports import (
+    Answer,
+    InvalidAudio,
+    Rejected,
+    VideoMaterial,
+)
 from video_analysis.modules.scheduling.task.models import RetryPolicy, Task, TaskKind, TaskStatus
 from video_analysis.modules.scheduling.task.repository import TaskRepository
 from video_analysis.modules.scheduling.task.service import TaskService
@@ -32,36 +42,36 @@ COMPLETED = {"type": "job", "status": "completed"}
 
 
 @pytest.fixture
-def setup(database, workspace) -> Setup:
+def setup(database: Database, workspace: Workspace) -> Setup:
     return Setup(database, workspace)
 
 
-async def accept_videos(database, count: int) -> None:
+async def accept_videos(database: Database, count: int) -> None:
     for index in range(count):
         await accept(database, video_message(f"j-{index}", content=f"video {index}".encode()))
 
 
-def completed_jobs(database, count: int):
+def completed_jobs(database: Database, count: int) -> Callable[[], Awaitable[bool]]:
     async def reached() -> bool:
         return len(await events(database, **COMPLETED)) == count
 
     return reached
 
 
-def downloads(setup: Setup, count: int):
+def downloads(setup: Setup, count: int) -> Callable[[], Awaitable[bool]]:
     async def reached() -> bool:
         return setup.materials.downloads == count
 
     return reached
 
 
-async def task_states(database) -> set[tuple[TaskKind, TaskStatus]]:
+async def task_states(database: Database) -> set[tuple[TaskKind, TaskStatus]]:
     job = await load_job(database)
     async with database.transaction() as session:
         return {(task.kind, task.status) for task in await TaskRepository(session).of_job(job.id)}
 
 
-async def claim(database, kind: TaskKind, lease: timedelta) -> Task:
+async def claim(database: Database, kind: TaskKind, lease: timedelta) -> Task:
     """像 Worker 一样领取一项任务。"""
     async with database.transaction() as session:
         now = utcnow()
@@ -71,7 +81,7 @@ async def claim(database, kind: TaskKind, lease: timedelta) -> Task:
         return task
 
 
-async def test_video_result_is_reported_with_every_stage(database, setup):
+async def test_video_result_is_reported_with_every_stage(database: Database, setup: Setup) -> None:
     await configure_ai(database)
     await accept(database, video_message())
 
@@ -104,7 +114,9 @@ async def test_video_result_is_reported_with_every_stage(database, setup):
     assert len(setup.workspace.frames(job.id)) == 3
 
 
-async def test_summary_tags_come_from_the_supplied_recognitions(database, setup):
+async def test_summary_tags_come_from_the_supplied_video_tags(
+    database: Database, setup: Setup
+) -> None:
     await configure_ai(database)
     await accept(database, summary_message("美妆", "穿搭"))
 
@@ -117,7 +129,69 @@ async def test_summary_tags_come_from_the_supplied_recognitions(database, setup)
     }
 
 
-async def test_video_without_audio_track_skips_listening(database, workspace):
+@pytest.mark.parametrize("configured_attempts", [1, 4])
+async def test_summary_invalid_decision_retries_at_most_once(
+    database: Database, workspace: Workspace, configured_attempts: int
+) -> None:
+    ai = FakeAi(summary_decision=SummaryDecision(noise_topic_ids=[3]))
+    setup = Setup(database, workspace, ai=ai, retry=RetryPolicy(configured_attempts, timedelta()))
+    await configure_ai(database)
+    await accept(database, summary_message("美妆"))
+
+    await setup.run_until(emitted(database, job_id="s-1", type="job", status="failed"))
+
+    attempts = min(configured_attempts, 2)
+    assert ai.summary_candidates == [["美妆"]] * attempts
+    job = await load_job(database, "s-1")
+    assert job.status == JobStatus.FAILED and job.result is None
+    assert job.error == "noise_topic_id 3 is outside the candidate range [0, 1)"
+    async with database.transaction() as session:
+        repository = TaskRepository(session)
+        [task] = await repository.of_job(job.id)
+        assert (task.status, task.attempts, task.result) == (TaskStatus.FAILED, attempts, None)
+        assert await repository.next_task([TaskKind.SUMMARIZE], utcnow(), 1) is None
+    retries = await events(database, job_id="s-1", stage="summarize", status="retrying")
+    assert len(retries) == attempts - 1
+    [failed] = await events(database, job_id="s-1", type="job", status="failed")
+    assert failed["error"] == job.error
+
+
+@pytest.mark.parametrize("timeout_attempt", [1, 2])
+async def test_summary_timeout_is_terminal_when_retry_already_used(
+    database: Database, workspace: Workspace, monkeypatch: pytest.MonkeyPatch, timeout_attempt: int
+) -> None:
+    setup = Setup(database, workspace, retry=RetryPolicy(4, timedelta()))
+    attempts = 0
+
+    async def timed_out_summary(
+        profile: AiProfile, candidates: Sequence[str]
+    ) -> Answer[SummaryDecision]:
+        nonlocal attempts
+        attempts += 1
+        if attempts < timeout_attempt:
+            raise OSError("connection reset")
+        raise TimeoutError("no response")
+
+    monkeypatch.setattr(setup.ai, "summarize", timed_out_summary)
+    await configure_ai(database)
+    await accept(database, summary_message("美妆"))
+    task_status = TaskStatus.NEEDS_REVIEW if timeout_attempt == 1 else TaskStatus.FAILED
+    job_status = JobStatus(task_status.value)
+
+    await setup.run_until(emitted(database, job_id="s-1", type="job", status=job_status))
+
+    job = await load_job(database, "s-1")
+    assert (job.status, job.error, attempts) == (job_status, "no response", timeout_attempt)
+    async with database.transaction() as session:
+        repository = TaskRepository(session)
+        [task] = await repository.of_job(job.id)
+        assert (task.status, task.attempts) == (task_status, timeout_attempt)
+        assert await repository.next_task([TaskKind.SUMMARIZE], utcnow(), 1) is None
+
+
+async def test_video_without_audio_track_skips_listening(
+    database: Database, workspace: Workspace
+) -> None:
     setup = Setup(database, workspace, media=FakeMedia(has_audio=False))
     await configure_ai(database)
     await accept(database, video_message())
@@ -136,7 +210,9 @@ async def test_video_without_audio_track_skips_listening(database, workspace):
     assert len(setup.ai.prompts) == 1
 
 
-async def test_no_usable_audio_is_reported_by_the_audio_stage(database, workspace):
+async def test_no_usable_audio_is_reported_by_the_audio_stage(
+    database: Database, workspace: Workspace
+) -> None:
     media = FakeMedia(segments=0)
     media.frame_count = 6
     setup = Setup(database, workspace, media=media)
@@ -161,8 +237,14 @@ async def test_no_usable_audio_is_reported_by_the_audio_stage(database, workspac
     ],
 )
 async def test_invalid_audio_is_audited_and_video_and_creator_still_complete(
-    database, workspace, monkeypatch, caplog, message, original_indices, expected_transcript
-):
+    database: Database,
+    workspace: Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+    message: str,
+    original_indices: list[int],
+    expected_transcript: str,
+) -> None:
     media = FakeMedia(segments=len(original_indices))
     media.frame_count = 6
     setup = Setup(database, workspace, media=media, retry=RetryPolicy(max_attempts=3))
@@ -170,18 +252,20 @@ async def test_invalid_audio_is_audited_and_video_and_creator_still_complete(
     listen = setup.ai.listen
     recognize = setup.ai.recognize
 
-    async def extract_with_indices(source, target):
+    async def extract_with_indices(source: Path, target: Path) -> int:
         count = await extract_audio(source, target)
         (target / AUDIO_SEGMENT_INDICES).write_text(json.dumps(original_indices), encoding="utf-8")
         return count
 
-    async def reject_first_segment(profile, audio):
+    async def reject_first_segment(profile: AiProfile, audio: Path) -> Answer[Listening]:
         assert audio.is_file()
         if audio.stem == "000":
             raise InvalidAudio(f"Error code: 400 - {message}")
         return await listen(profile, audio)
 
-    async def recognize_six_frames(profile, material):
+    async def recognize_six_frames(
+        profile: AiProfile, material: VideoMaterial
+    ) -> Answer[Recognition]:
         assert [path.name for path in material.frames] == [f"{i:03d}.jpg" for i in range(6)]
         assert material.listening.transcript == expected_transcript
         return await recognize(profile, material)
@@ -224,7 +308,7 @@ async def test_invalid_audio_is_audited_and_video_and_creator_still_complete(
             "run": 1,
             "batch_id": "b-1",
             "creator_id": "c-1",
-            "videos": [{"job_id": "j-1", "run": 1, "recognition": recognition}],
+            "videos": [{"job_id": "j-1", "run": 1, "tags": recognition["tags"]}],
         }
     )
     await accept(database, summary_input)
@@ -243,8 +327,14 @@ async def test_invalid_audio_is_audited_and_video_and_creator_still_complete(
     ids=["content_inspection", "timeout", "network_error"],
 )
 async def test_other_listen_errors_keep_their_original_handling(
-    database, workspace, monkeypatch, error, status, outcome, attempts
-):
+    database: Database,
+    workspace: Workspace,
+    monkeypatch: pytest.MonkeyPatch,
+    error: Exception,
+    status: str,
+    outcome: CallOutcome,
+    attempts: int,
+) -> None:
     setup = Setup(
         database,
         workspace,
@@ -252,7 +342,7 @@ async def test_other_listen_errors_keep_their_original_handling(
         retry=RetryPolicy(max_attempts=3, base_delay=timedelta(0)),
     )
 
-    async def fail_listen(profile, audio):
+    async def fail_listen(profile: AiProfile, audio: Path) -> Answer[Listening]:
         raise error
 
     monkeypatch.setattr(setup.ai, "listen", fail_listen)
@@ -273,7 +363,7 @@ async def test_other_listen_errors_keep_their_original_handling(
     assert await events(database, stage="recognize") == []
 
 
-async def test_ai_requests_never_exceed_model_capacity(database, setup):
+async def test_ai_requests_never_exceed_model_capacity(database: Database, setup: Setup) -> None:
     await configure_ai(database, capacity=2)
     await accept_videos(database, 3)
     setup.ai.gate.clear()
@@ -288,7 +378,9 @@ async def test_ai_requests_never_exceed_model_capacity(database, setup):
     assert setup.ai.peak == 2
 
 
-async def test_requests_in_flight_keep_their_model_when_routes_change(database, workspace):
+async def test_requests_in_flight_keep_their_model_when_routes_change(
+    database: Database, workspace: Workspace
+) -> None:
     setup = Setup(database, workspace, media=FakeMedia(segments=0))
     await configure_ai(database, model="old-model", capacity=1)
     await accept_videos(database, 2)
@@ -305,7 +397,9 @@ async def test_requests_in_flight_keep_their_model_when_routes_change(database, 
     assert setup.ai.models == ["old-model", "new-model"]
 
 
-async def test_new_videos_start_only_while_models_need_more_work(database, setup):
+async def test_new_videos_start_only_while_models_need_more_work(
+    database: Database, setup: Setup
+) -> None:
     await configure_ai(database, capacity=1)
     await accept_videos(database, 4)
     setup.materials.gate.clear()
@@ -316,14 +410,16 @@ async def test_new_videos_start_only_while_models_need_more_work(database, setup
         assert setup.materials.downloads == 2
 
 
-async def test_workers_admit_new_videos_one_at_a_time(database, setup, monkeypatch):
+async def test_workers_admit_new_videos_one_at_a_time(
+    database: Database, setup: Setup, monkeypatch: pytest.MonkeyPatch
+) -> None:
     await configure_ai(database, capacity=1)
     await accept_videos(database, 4)
     setup.materials.gate.clear()
     count = TaskRepository.preparing_videos
     checks = 0
 
-    async def slow_count(repository):
+    async def slow_count(repository: TaskRepository) -> int:
         nonlocal checks
         result = await count(repository)
         await asyncio.sleep(0.1)  # 拉长计数到领取之间的窗口，让两个 Worker 的判断重叠
@@ -341,7 +437,9 @@ async def test_workers_admit_new_videos_one_at_a_time(database, setup, monkeypat
             assert await JobRepository(session).processing_videos() == 1
 
 
-async def test_stale_execution_cannot_overwrite_a_retried_task(database, setup):
+async def test_stale_execution_cannot_overwrite_a_retried_task(
+    database: Database, setup: Setup
+) -> None:
     await configure_ai(database)
     await accept(database, video_message())
 
@@ -362,7 +460,9 @@ async def test_stale_execution_cannot_overwrite_a_retried_task(database, setup):
     }
 
 
-async def test_timed_out_request_waits_for_review_instead_of_resending(database, workspace):
+async def test_timed_out_request_waits_for_review_instead_of_resending(
+    database: Database, workspace: Workspace
+) -> None:
     setup = Setup(database, workspace, ai=FakeAi(slow={"美妆"}), media=FakeMedia(segments=0))
     await configure_ai(database, timeout=0.2)
     await accept(database, video_message())
@@ -378,7 +478,9 @@ async def test_timed_out_request_waits_for_review_instead_of_resending(database,
     await setup.run_until(emitted(database, **COMPLETED))
 
 
-async def test_retry_after_files_expire_starts_again_from_the_video(database, workspace):
+async def test_retry_after_files_expire_starts_again_from_the_video(
+    database: Database, workspace: Workspace
+) -> None:
     """抽帧图片和音频段过了保留期再补跑：重新下载视频、抽帧，不拿空图片去识别。"""
     setup = Setup(
         database,
@@ -405,7 +507,9 @@ async def test_retry_after_files_expire_starts_again_from_the_video(database, wo
         assert [event["attempt"] for event in started] == [1, 1]
 
 
-async def test_recognition_without_frames_fails_instead_of_guessing(database, workspace):
+async def test_recognition_without_frames_fails_instead_of_guessing(
+    database: Database, workspace: Workspace
+) -> None:
     media = FakeMedia(segments=0)
     media.frame_count = 0
     setup = Setup(database, workspace, media=media)
@@ -417,7 +521,9 @@ async def test_recognition_without_frames_fails_instead_of_guessing(database, wo
     assert setup.ai.models == []
 
 
-async def test_rejected_request_fails_at_once_instead_of_retrying(database, workspace):
+async def test_rejected_request_fails_at_once_instead_of_retrying(
+    database: Database, workspace: Workspace
+) -> None:
     setup = Setup(
         database,
         workspace,
@@ -438,7 +544,9 @@ async def test_rejected_request_fails_at_once_instead_of_retrying(database, work
     assert job["attempt_id"] == stage["attempt_id"]
 
 
-async def test_new_run_analyzes_again_with_the_newly_activated_prompt(database, setup):
+async def test_new_run_analyzes_again_with_the_newly_activated_prompt(
+    database: Database, setup: Setup
+) -> None:
     await configure_ai(database)
     await accept(database, video_message())
     await setup.run_until(emitted(database, run=1, **COMPLETED))
@@ -459,7 +567,9 @@ async def test_new_run_analyzes_again_with_the_newly_activated_prompt(database, 
     assert [call["prompt_version"] for call in recognitions] == [None, prompt.version]
 
 
-async def test_identical_analysis_reuses_the_earlier_result(database, setup):
+async def test_identical_analysis_reuses_the_earlier_result(
+    database: Database, setup: Setup
+) -> None:
     await configure_ai(database)
     await accept(database, video_message("j-1"))
     await setup.run_until(emitted(database, job_id="j-1", **COMPLETED))
@@ -486,7 +596,9 @@ async def test_identical_analysis_reuses_the_earlier_result(database, setup):
     assert fresh["reused_from"] is None
 
 
-async def test_cancelled_job_stops_and_its_files_are_removed(database, setup):
+async def test_cancelled_job_stops_and_its_files_are_removed(
+    database: Database, setup: Setup
+) -> None:
     await configure_ai(database)
     await accept(database, video_message())
     job = await load_job(database)
@@ -507,7 +619,7 @@ async def test_cancelled_job_stops_and_its_files_are_removed(database, setup):
     assert await events(database, **COMPLETED) == []
 
 
-async def test_paused_batch_waits_until_resumed(database, setup):
+async def test_paused_batch_waits_until_resumed(database: Database, setup: Setup) -> None:
     await configure_ai(database)
     async with database.transaction() as session:
         await BatchRepository(session).set_paused("b-1", True)
@@ -521,7 +633,9 @@ async def test_paused_batch_waits_until_resumed(database, setup):
         await wait_until(emitted(database, **COMPLETED))
 
 
-async def test_files_are_removed_once_the_retention_period_ends(database, workspace):
+async def test_files_are_removed_once_the_retention_period_ends(
+    database: Database, workspace: Workspace
+) -> None:
     setup = Setup(database, workspace, retention=timedelta(0))
     await configure_ai(database)
     await accept(database, video_message())
@@ -537,7 +651,7 @@ async def test_files_are_removed_once_the_retention_period_ends(database, worksp
     assert (await load_job(database)).artifacts_until is None
 
 
-async def test_retention_cleanup_can_be_disabled(database, workspace):
+async def test_retention_cleanup_can_be_disabled(database: Database, workspace: Workspace) -> None:
     setup = Setup(database, workspace, retention=timedelta(0))
     await configure_ai(database)
     await accept(database, video_message())
@@ -549,4 +663,5 @@ async def test_retention_cleanup_can_be_disabled(database, workspace):
         await wait_until(emitted(database, **COMPLETED, kind="summary"))
 
     assert setup.workspace.frames(job.id)
-    assert (await load_job(database)).artifacts_until <= utcnow()
+    artifacts_until = (await load_job(database)).artifacts_until
+    assert artifacts_until is not None and artifacts_until <= utcnow()

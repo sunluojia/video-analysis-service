@@ -1,13 +1,13 @@
 from dataclasses import dataclass, field
 from datetime import datetime
 from enum import StrEnum
-from typing import Self
+from typing import Any, Self
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
 
 from video_analysis.core.common.clock import utcnow
-from video_analysis.modules.analysis.job.results import Recognition
+from video_analysis.modules.analysis.job.tag_rules import build_summary_candidates
 
 
 class JobKind(StrEnum):
@@ -41,15 +41,18 @@ class VideoInput(BaseModel):
 
 
 class SourceVideo(BaseModel):
-    """参与作者汇总的一条视频结果。"""
+    """参与作者汇总的视频标签及其来源。"""
 
     job_id: str
-    run: int
-    recognition: Recognition
+    run: int = Field(ge=1)
+    tags: list[str]
 
 
 class SummaryInput(BaseModel):
     videos: list[SourceVideo] = Field(min_length=1)
+
+    def candidates(self) -> list[str]:
+        return build_summary_candidates([video.tags for video in self.videos])
 
 
 @dataclass(frozen=True)
@@ -67,14 +70,14 @@ class Job:
     """分析轮次；重新分析时由调度中心递增。"""
     batch_id: str
     creator_id: str
-    inputs: dict
+    inputs: dict[str, Any]
     id: UUID = field(default_factory=uuid4)
     status: JobStatus = JobStatus.ACCEPTED
     duration: float | None = None
     frame_count: int | None = None
     segment_count: int | None = None
     """待听音的音频段数；None 表示音频尚未准备，0 表示无音轨或数字静音。"""
-    result: dict | None = None
+    result: dict[str, Any] | None = None
     error: str | None = None
     analysis_key: str | None = None
     """素材、输入和模型配置的摘要，相同时可以复用结果。"""
@@ -92,7 +95,7 @@ class Job:
     def summary(self) -> SummaryInput:
         return SummaryInput.model_validate(self.inputs)
 
-    def restart(self, run: int, inputs: dict, now: datetime) -> None:
+    def restart(self, run: int, inputs: dict[str, Any], now: datetime) -> None:
         """新一轮分析：丢弃上一轮的进度和结果。"""
         self.run, self.inputs = run, inputs
         self.status = JobStatus.ACCEPTED
@@ -114,11 +117,15 @@ class Job:
         """图片已抽取，且所需的听音结果全部齐备。"""
         return self.frame_count is not None and self.segment_count == listened_segments
 
-    def complete(self, result: dict, now: datetime) -> None:
+    def complete(self, result: dict[str, Any], now: datetime) -> None:
         self.status = JobStatus.COMPLETED
         self.result = result
         self.error = None
         self.finished_at = now
+
+    def complete_summary(self, tags: list[str], now: datetime) -> None:
+        videos = [{"job_id": video.job_id, "run": video.run} for video in self.summary.videos]
+        self.complete({"tags": tags, "videos": videos}, now)
 
     def reuse(self, earlier: Self, now: datetime) -> None:
         """采用之前相同分析的结果，不再下载和调用模型。"""

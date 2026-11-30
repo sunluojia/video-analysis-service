@@ -1,6 +1,6 @@
 from datetime import datetime
 from enum import StrEnum
-from typing import Annotated, Literal, Self
+from typing import Annotated, Any, Literal, Self
 from uuid import UUID, uuid4
 
 from pydantic import BaseModel, Field
@@ -33,7 +33,7 @@ class AnalyzeVideo(JobMessage, VideoInput):
 
 
 class SummarizeCreator(JobMessage, SummaryInput):
-    """作者汇总任务，输入是调度中心收齐的各视频识别结果。"""
+    """作者汇总任务，输入是调度中心保存的各成功视频标签。"""
 
 
 class StageStatus(StrEnum):
@@ -65,7 +65,7 @@ class JobEvent(BaseModel):
     kind: JobKind
     status: JobStatus
     occurred_at: datetime
-    result: dict | None = None
+    result: dict[str, Any] | None = None
     error: str | None = None
     reused_from: str | None = None
     artifacts_until: datetime | None = None
@@ -117,7 +117,7 @@ class StageEvent(BaseModel):
     model: str | None = None
     prompt_version: int | None = None
     """None 表示内置提示词。"""
-    result: dict | None = None
+    result: dict[str, Any] | None = None
     error: str | None = None
     retry_at: datetime | None = None
     executor_id: str | None = None

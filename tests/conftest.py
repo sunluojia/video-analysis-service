@@ -1,4 +1,5 @@
 import os
+from collections.abc import AsyncIterator
 from pathlib import Path
 
 import httpx
@@ -30,7 +31,7 @@ def database_url() -> str:
 
 
 @pytest.fixture
-async def database(database_url: str):
+async def database(database_url: str) -> AsyncIterator[Database]:
     database = Database(database_url)
     tables = ", ".join(table.name for table in metadata.sorted_tables)
     async with database.engine.begin() as connection:
@@ -40,17 +41,23 @@ async def database(database_url: str):
 
 
 @pytest.fixture
-def workspace(tmp_path) -> Workspace:
+def workspace(tmp_path: Path) -> Workspace:
     return Workspace(tmp_path / "work")
 
 
 @pytest.fixture
-async def client(database_url: str, database: Database, tmp_path):
+async def client(
+    database_url: str, database: Database, tmp_path: Path
+) -> AsyncIterator[httpx.AsyncClient]:
     """不运行 lifespan，测试不向调度中心注册。"""
     app = create_app(api_settings(database_url=database_url, work_root=tmp_path / "work"))
-    async with httpx.AsyncClient(
-        transport=httpx.ASGITransport(app),
-        base_url="http://test",
-        headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
-    ) as client:
-        yield client
+    app_database: Database = app.state.database
+    try:
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app),
+            base_url="http://test",
+            headers={"Authorization": f"Bearer {SERVICE_TOKEN}"},
+        ) as client:
+            yield client
+    finally:
+        await app_database.dispose()

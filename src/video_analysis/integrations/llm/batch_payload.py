@@ -2,6 +2,7 @@ import base64
 import json
 import logging
 from dataclasses import dataclass
+from typing import Any
 
 from langchain_core.utils.function_calling import convert_to_openai_tool
 from pydantic import ValidationError
@@ -10,7 +11,8 @@ from video_analysis.integrations.llm.batch_recognition import RecognitionTool, n
 from video_analysis.integrations.llm.langchain_client import RETRYABLE_STATUS
 from video_analysis.modules.ai.call.formatting import recognition_prompt, summary_prompt
 from video_analysis.modules.ai.call.models import AiProfile, Usage
-from video_analysis.modules.analysis.job.results import CreatorTags, Recognition
+from video_analysis.modules.analysis.job.results import Recognition
+from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
 from video_analysis.modules.scheduling.execution.ports import Answer, Rejected, VideoMaterial
 from video_analysis.modules.scheduling.task.models import TaskKind
 
@@ -18,7 +20,10 @@ log = logging.getLogger(__name__)
 
 CHAT_COMPLETIONS = "/v1/chat/completions"
 LINE_LIMIT = 900 * 1024
-SCHEMAS = {TaskKind.RECOGNIZE: Recognition, TaskKind.SUMMARIZE: CreatorTags}
+SCHEMAS: dict[TaskKind, type[Recognition] | type[SummaryDecision]] = {
+    TaskKind.RECOGNIZE: Recognition,
+    TaskKind.SUMMARIZE: SummaryDecision,
+}
 PARAMETERS = frozenset(
     {
         "enable_thinking",
@@ -73,11 +78,12 @@ def build_line(
     custom_id: str,
     profile: AiProfile,
     kind: TaskKind,
-    material: VideoMaterial | list[Recognition],
+    material: VideoMaterial | list[str],
     max_bytes: int,
 ) -> RequestLine:
     limit = min(LINE_LIMIT, max_bytes)
     frame_count = None
+    content: str | list[dict[str, object]]
     if isinstance(material, VideoMaterial):
         frame_count = len(material.frames)
         if sum(4 * ((frame.stat().st_size + 2) // 3) for frame in material.frames) > limit:
@@ -109,7 +115,7 @@ def build_line(
     return RequestLine(custom_id, data, frame_count)
 
 
-def _parameters(profile: AiProfile) -> dict:
+def _parameters(profile: AiProfile) -> dict[str, Any]:
     extra = profile.params.get("extra_body") or {}
     params = {key: extra[key] for key in PARAMETERS if key in extra}
     params.update({key: profile.params[key] for key in PARAMETERS if key in profile.params})
@@ -136,7 +142,9 @@ def provider_error(code: object = None, status: int | None = None) -> Exception:
     return RuntimeError(message)
 
 
-def parse_result(kind: TaskKind, row: dict) -> Answer[Recognition | CreatorTags] | Exception:
+def parse_result(
+    kind: TaskKind, row: dict[str, Any]
+) -> Answer[Recognition | SummaryDecision] | Exception:
     response = row.get("response")
     response = response if isinstance(response, dict) else {}
     body = response.get("body")
@@ -158,13 +166,13 @@ def parse_result(kind: TaskKind, row: dict) -> Answer[Recognition | CreatorTags]
             )
         else:
             arguments = message["content"]
+        arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
         if schema is Recognition:
-            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
             if isinstance(arguments, dict):
                 arguments = normalize_recognition(arguments)
-            value = Recognition.model_validate(arguments)
+            value: Recognition | SummaryDecision = Recognition.model_validate(arguments)
         else:
-            value = CreatorTags.model_validate_json(arguments)
+            value = SummaryDecision.model_validate(arguments, strict=True, extra="forbid")
     except ValidationError as error:
         reasons = []
         issues = error.errors(include_input=False, include_context=False, include_url=False)
@@ -186,7 +194,7 @@ def _invalid_result(kind: TaskKind, reason: str) -> RuntimeError:
     return RuntimeError("Bailian Batch returned an invalid structured result")
 
 
-def _usage(data: dict | None) -> Usage | None:
+def _usage(data: object) -> Usage | None:
     if not isinstance(data, dict):
         return None
     source, output = data.get("prompt_tokens"), data.get("completion_tokens")

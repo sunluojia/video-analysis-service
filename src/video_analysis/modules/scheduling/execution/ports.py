@@ -7,7 +7,8 @@ from typing import Protocol
 
 from video_analysis.modules.ai.call.models import AiProfile, Usage
 from video_analysis.modules.analysis.job.models import Material, MediaInfo
-from video_analysis.modules.analysis.job.results import CreatorTags, Listening, Recognition
+from video_analysis.modules.analysis.job.results import Listening, Recognition
+from video_analysis.modules.analysis.job.summary_selector import SummaryDecision
 
 
 class Materials(Protocol):
@@ -64,5 +65,5 @@ class VideoAi(Protocol):
         self, profile: AiProfile, material: VideoMaterial
     ) -> Answer[Recognition]: ...
     async def summarize(
-        self, profile: AiProfile, videos: Sequence[Recognition]
-    ) -> Answer[CreatorTags]: ...
+        self, profile: AiProfile, candidates: Sequence[str]
+    ) -> Answer[SummaryDecision]: ...
