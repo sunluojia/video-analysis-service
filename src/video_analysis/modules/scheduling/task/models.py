@@ -39,11 +39,15 @@ class TaskStatus(StrEnum):
 class RetryPolicy:
     max_attempts: int = 3
     base_delay: timedelta = timedelta(seconds=30)
+    parse_delay: timedelta = timedelta(seconds=4)
 
-    def next_run(self, attempts: int, now: datetime) -> datetime | None:
+    def next_run(
+        self, attempts: int, now: datetime, *, parse_failure: bool = False
+    ) -> datetime | None:
         if attempts >= self.max_attempts:
             return None
-        return now + self.base_delay * 2 ** (attempts - 1)
+        delay = self.parse_delay if parse_failure else self.base_delay
+        return now + delay * 2 ** (attempts - 1)
 
 
 @dataclass
@@ -83,11 +87,15 @@ class Task:
         self.error = None
         self._finish(now)
 
-    def fail(self, error: str, now: datetime, retry: RetryPolicy | None) -> None:
+    def fail(
+        self, error: str, now: datetime, retry: RetryPolicy | None, *, parse_failure: bool = False
+    ) -> None:
         """失败后按退避时间重新排队；不重试或次数用尽则终止。"""
         self.error = error
         self.lease_expires_at = None
-        next_run = retry.next_run(self.attempts, now) if retry else None
+        next_run = (
+            retry.next_run(self.attempts, now, parse_failure=parse_failure) if retry else None
+        )
         if next_run is None:
             self.status = TaskStatus.FAILED
             self._finish(now)

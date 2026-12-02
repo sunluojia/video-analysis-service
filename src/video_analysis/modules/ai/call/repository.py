@@ -10,7 +10,8 @@ from video_analysis.modules.ai.call.models import AiProfile, CallOutcome, Usage
 from video_analysis.modules.ai.call.tables import ai_calls
 from video_analysis.modules.ai.prompt.tables import ai_prompts
 from video_analysis.modules.analysis.job.tables import jobs
-from video_analysis.modules.scheduling.task.models import Task
+from video_analysis.modules.scheduling.task.models import Task, TaskStatus
+from video_analysis.modules.scheduling.task.tables import tasks
 
 type Bucket = Literal["hour", "day"]
 TIME_ZONE = "Asia/Shanghai"
@@ -52,11 +53,23 @@ class CallRepository(Repository):
             )
         )
 
-    async def expire(self, now: datetime) -> None:
-        """超过期限仍未结束的调用视为丢失，释放额度。"""
+    async def expire_orphans(self, now: datetime, limit: int) -> None:
+        """回收取消等操作遗留的调用。仍有效的任务租约由任务回收流程处理。"""
+        current_lease = select(tasks.c.id).where(
+            tasks.c.id == ai_calls.c.task_id,
+            tasks.c.lease_id == ai_calls.c.id,
+            tasks.c.status == TaskStatus.RUNNING,
+        ).exists()
+        expired = (
+            select(ai_calls.c.id)
+            .where(ai_calls.c.finished_at.is_(None), ai_calls.c.deadline < now, ~current_lease)
+            .order_by(ai_calls.c.deadline, ai_calls.c.id)
+            .limit(limit)
+            .with_for_update(skip_locked=True)
+        )
         await self._session.execute(
             update(ai_calls)
-            .where(ai_calls.c.finished_at.is_(None), ai_calls.c.deadline < now)
+            .where(ai_calls.c.id.in_(expired))
             .values(finished_at=now, outcome=CallOutcome.LOST)
         )
 

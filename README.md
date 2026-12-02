@@ -55,6 +55,12 @@ docker compose -f deployment/compose.yaml up -d --build
 
 compose 自带 PostgreSQL 和 Redis，便于单独运行；和调度中心一起部署时，把 `deployment/compose.yaml` 里的 `VA_REDIS_URL` 改为调度中心使用的 Redis。compose 里写的数据库和 Redis 地址会覆盖 `.env`（`.env` 里是源码运行用的本机地址），改 `.env` 不起作用。API 发布在 8000 端口供调度中心经局域网访问，`VA_PUBLIC_URL` 设为调度中心能访问到的地址。
 
+### PostgreSQL 连接预算
+
+API 和 consumer 默认每进程最多使用 15 个连接（基础池 5，加溢出 10）。worker 的基础池至少为 `VA_THREAD_POOL_SIZE + 6`，加上配置的溢出上限。默认 Compose 各运行一个进程，worker 使用默认 4 个线程，三个进程合计最多 50 个连接。
+
+Computer B 的 Route 1 配置应仅在 `analysis-worker` 的 `environment` 中设置 `VA_DATABASE_POOL_SIZE=22` 和 `VA_DATABASE_MAX_OVERFLOW=10`，共用 `.env` 保持默认。worker 使用 16 个线程时最多 32 个连接，API、consumer 和 worker 各一个进程时合计最多 62 个。增加进程数、容器副本或线程数时，按进程累加池上限，并在 PostgreSQL `max_connections=200` 内给调度中心、迁移和管理连接留出空间。
+
 ### 与爬取程序同机部署
 
 爬取程序和分析服务放在同一台服务器、调度中心在别处（例如本地电脑经内网穿透访问）时，让视频只留在服务器上：

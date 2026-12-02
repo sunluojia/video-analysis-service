@@ -3,10 +3,13 @@ from datetime import datetime
 from uuid import UUID
 
 from sqlalchemy import ColumnElement, Select, and_, func, or_, select, update
+from sqlalchemy.dialects.postgresql import JSONB, aggregate_order_by
+from sqlalchemy.orm import aliased
 
+from video_analysis.core.common.errors import NotFound
 from video_analysis.core.database.repository import Repository
 from video_analysis.modules.analysis.batch.tables import batches
-from video_analysis.modules.analysis.job.models import JobKind, JobStatus
+from video_analysis.modules.analysis.job.models import Job, JobKind, JobStatus
 from video_analysis.modules.analysis.job.results import Listening
 from video_analysis.modules.analysis.job.tables import jobs
 from video_analysis.modules.scheduling.task.models import AI_KINDS, Task, TaskKind, TaskStatus
@@ -27,35 +30,55 @@ class TaskRepository(Repository):
             stmt = stmt.with_for_update()
         return list(await self._session.scalars(stmt))
 
-    async def listen_results(self, job_id: UUID) -> list[Listening]:
-        """按时间顺序返回已完成的听音结果。"""
-        stmt = (
-            select(Task)
-            .filter_by(job_id=job_id, kind=TaskKind.LISTEN, status=TaskStatus.SUCCEEDED)
-            .order_by(tasks.c.segment)
+    @staticmethod
+    def _listening_for(job_id: UUID) -> ColumnElement[bool]:
+        return and_(
+            tasks.c.job_id == job_id,
+            tasks.c.kind == TaskKind.LISTEN,
+            tasks.c.status == TaskStatus.SUCCEEDED,
         )
-        return [Listening.model_validate(task.result) for task in await self._session.scalars(stmt)]
 
-    async def waiting_since(
-        self,
+    async def job_with_listening(self, job_id: UUID) -> tuple[Job, list[Listening]]:
+        """一次读取分析输入和按分段顺序排列的听音结果。"""
+        results = (
+            select(func.jsonb_agg(aggregate_order_by(tasks.c.result, tasks.c.segment), type_=JSONB))
+            .where(self._listening_for(job_id))
+            .scalar_subquery()
+        )
+        row = (
+            await self._session.execute(select(Job, results).where(jobs.c.id == job_id))
+        ).one_or_none()
+        if row is None:
+            raise NotFound(f"Job {job_id} 不存在")
+        job, listening = row
+        return job, [Listening.model_validate(result) for result in listening or ()]
+
+    async def listened_count(self, job_id: UUID) -> int:
+        stmt = select(func.count()).select_from(tasks).where(self._listening_for(job_id))
+        return (await self._session.execute(stmt)).scalar_one()
+
+    @classmethod
+    def waiting_since_query(
+        cls,
         kinds: Collection[TaskKind],
         now: datetime,
         listen_limit: int,
         *,
         batch_kinds: Collection[TaskKind] = (),
-    ) -> dict[TaskKind, datetime]:
+    ) -> Select:
         """各类可执行任务中等待最久者的可执行时间。"""
-        stmt = (
-            self._realtime(
-                self._executable(
-                    select(tasks.c.kind, func.min(tasks.c.run_after)), now, listen_limit
+        return (
+            cls._realtime(
+                cls._executable(
+                    select(tasks.c.kind, func.min(tasks.c.run_after).label("waiting_since")),
+                    now,
+                    listen_limit,
                 ),
                 batch_kinds,
             )
             .where(tasks.c.kind.in_(kinds))
             .group_by(tasks.c.kind)
         )
-        return dict((await self._session.execute(stmt)).all())
 
     async def ready_counts(
         self, now: datetime, listen_limit: int, *, batch_kinds: Collection[TaskKind] = ()
@@ -66,17 +89,29 @@ class TaskRepository(Repository):
         ).group_by(tasks.c.kind)
         return dict((await self._session.execute(stmt)).all())
 
-    async def preparing_videos(self) -> int:
-        """处理中、还没有产生 AI 任务的视频数：它们即将带来模型工作。"""
+    async def admission_counts(
+        self, now: datetime, listen_limit: int, *, batch_kinds: Collection[TaskKind]
+    ) -> tuple[int, int]:
+        """一次读出等待模型的工作量和全局处理中视频数。"""
+        ready_ai = (
+            self._realtime(
+                self._executable(select(func.count()).select_from(tasks), now, listen_limit),
+                batch_kinds,
+            )
+            .where(tasks.c.kind.in_(AI_KINDS))
+            .correlate(None)
+            .scalar_subquery()
+        )
         has_ai_task = (
             select(tasks.c.id)
             .where(tasks.c.job_id == jobs.c.id, tasks.c.kind.in_(AI_KINDS))
             .exists()
         )
-        stmt = select(func.count()).where(
-            jobs.c.kind == JobKind.VIDEO, jobs.c.status == JobStatus.PROCESSING, ~has_ai_task
+        stmt = select(ready_ai + func.count().filter(~has_ai_task), func.count()).where(
+            jobs.c.kind == JobKind.VIDEO, jobs.c.status == JobStatus.PROCESSING
         )
-        return (await self._session.execute(stmt)).scalar_one()
+        waiting, processing = (await self._session.execute(stmt)).one()
+        return waiting, processing
 
     async def running_counts(self) -> dict[TaskKind, int]:
         stmt = (
@@ -93,16 +128,49 @@ class TaskRepository(Repository):
         listen_limit: int,
         *,
         batch_kinds: Collection[TaskKind] = (),
+        preferred_kind: TaskKind | None = None,
+        job_status: JobStatus | None = None,
     ) -> Task | None:
-        """领取一项可执行任务；其他 Worker 正在领取的行会被跳过。"""
+        """领取一项可执行任务；任务或所属分析记录正在更新时跳过。"""
+        order = FAIR_ORDER
+        if preferred_kind is not None:
+            order = ((tasks.c.kind == preferred_kind).desc(), *order)
         stmt = (
             self._realtime(self._executable(select(Task), now, listen_limit), batch_kinds)
             .where(tasks.c.kind.in_(kinds))
-            .order_by(*FAIR_ORDER)
+            .order_by(*order)
             .limit(1)
-            .with_for_update(of=tasks, skip_locked=True)
+            .with_for_update(of=(tasks, jobs), skip_locked=True)
         )
+        if job_status is not None:
+            stmt = stmt.where(jobs.c.status == job_status)
         return await self._session.scalar(stmt)
+
+    async def lock_current_with_job(self, claimed: Task) -> tuple[Task, Job] | None:
+        """仍持有本次租约时，在同一条语句中依次锁住阶段任务、分析任务。"""
+        # 阶段行的锁在内层取得；外层取得分析任务的锁，保持取消和重新分析使用的锁顺序。
+        locked = aliased(
+            Task,
+            select(Task)
+            .where(
+                tasks.c.id == claimed.id,
+                tasks.c.status == TaskStatus.RUNNING,
+                tasks.c.lease_id == claimed.lease_id,
+            )
+            .with_for_update(of=tasks)
+            .subquery(),
+        )
+        stmt = (
+            select(locked, Job)
+            .join(Job, jobs.c.id == locked.job_id)
+            .with_for_update(of=jobs)
+            .execution_options(populate_existing=True)
+        )
+        row = (await self._session.execute(stmt)).one_or_none()
+        if row is None:
+            return None
+        task, job = row
+        return task, job
 
     async def batch_ready(self, kind: TaskKind, now: datetime, limit: int) -> list[Task]:
         """等待百炼 Batch 的可执行任务，先到的在前。"""
@@ -122,6 +190,8 @@ class TaskRepository(Repository):
 
     async def fall_back(self, task_ids: Collection[UUID]) -> None:
         """这些请求打包不了，改由实时调用执行。"""
+        if not task_ids:
+            return
         await self._session.execute(
             update(tasks).where(tasks.c.id.in_(task_ids)).values(ai_batch_fallback=True)
         )
@@ -151,13 +221,17 @@ class TaskRepository(Repository):
             update(batches).where(batches.c.id == batch_id).values(last_dispatched_at=now)
         )
 
-    async def expired(self, now: datetime) -> list[Task]:
+    async def lock_expired_with_jobs(self, now: datetime, limit: int) -> list[tuple[Task, Job]]:
+        """锁住待回收的阶段任务和所属分析记录，跳过正在写回的行。"""
         stmt = (
-            select(Task)
+            select(Task, Job)
+            .join(jobs, jobs.c.id == tasks.c.job_id)
             .where(tasks.c.status == TaskStatus.RUNNING, tasks.c.lease_expires_at < now)
-            .with_for_update(skip_locked=True)
+            .order_by(tasks.c.lease_expires_at, tasks.c.id)
+            .limit(limit)
+            .with_for_update(of=(tasks, jobs), skip_locked=True)
         )
-        return list(await self._session.scalars(stmt))
+        return [(task, job) for task, job in await self._session.execute(stmt)]
 
     @classmethod
     def _executable(cls, stmt: Select, now: datetime, listen_limit: int) -> Select:

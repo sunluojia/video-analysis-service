@@ -32,11 +32,14 @@ class AiPool:
     batch_kinds: frozenset[TaskKind] = frozenset()
     """开启批量模式的批次中，改由百炼 Batch 执行的任务类型。"""
 
-    def choose(self, usage: AiUsage, now: datetime) -> TaskKind | None:
+    def choose(
+        self, usage: AiUsage, now: datetime, *, recent: tuple[TaskKind, ...] = ()
+    ) -> TaskKind | None:
         """目标份额＋空闲借用。
 
         份额未用满且有待执行任务的类型优先；都已用满时，剩余额度借给等待中的类型。
         已发出的请求不中断，后到的类型通过后续释放的额度拿回份额。
+        同等份额资格下，按最近领取时间从早到晚轮转；尚未领取的类型按等待时间和优先级排序。
         """
         if (
             usage.recent_requests >= self.requests_per_minute
@@ -46,9 +49,10 @@ class AiPool:
         waiting = [kind for kind in usage.waiting_since if kind in self.shares]
         entitled = [kind for kind in waiting if usage.running.get(kind, 0) < self.shares[kind]]
         candidates = entitled or waiting
-        if not candidates:
-            return None
-        return max(candidates, key=lambda kind: self._priority(kind, usage, now))
+        unvisited = [kind for kind in candidates if kind not in recent]
+        if unvisited:
+            return max(unvisited, key=lambda kind: self._priority(kind, usage, now))
+        return next((kind for kind in recent if kind in candidates), None)
 
     @staticmethod
     def _priority(kind: TaskKind, usage: AiUsage, now: datetime) -> float:

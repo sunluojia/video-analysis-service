@@ -1,9 +1,11 @@
 import asyncio
+import shutil
 from collections.abc import Awaitable, Callable
 from datetime import timedelta
 from pathlib import Path
 
 import pytest
+from sqlalchemy import text
 
 from tests.factories import (
     accept,
@@ -18,11 +20,13 @@ from tests.modules.scheduling.execution.fakes import FakeAi, FakeMedia, Setup, i
 from video_analysis.core.common.clock import utcnow
 from video_analysis.core.database.engine import Database
 from video_analysis.core.storage.workspace import Workspace
+from video_analysis.modules.ai.batch.models import BatchJob
 from video_analysis.modules.ai.call.models import AiProfile, CallOutcome
 from video_analysis.modules.ai.call.repository import CallRepository
+from video_analysis.modules.ai.call.service import CallService
 from video_analysis.modules.ai.prompt.service import PromptService
 from video_analysis.modules.analysis.batch.repository import BatchRepository
-from video_analysis.modules.analysis.job.models import JobStatus
+from video_analysis.modules.analysis.job.models import Job, JobStatus
 from video_analysis.modules.analysis.job.repository import JobRepository
 from video_analysis.modules.analysis.job.results import Listening, SummaryDecision
 from video_analysis.modules.scheduling.execution.ports import Answer, Rejected
@@ -73,7 +77,10 @@ async def claim(database: Database, kind: TaskKind, lease: timedelta) -> Task:
         return task
 
 
-async def test_video_result_is_reported_with_every_stage(database: Database, setup: Setup) -> None:
+async def test_video_result_is_reported_with_every_stage(
+    database: Database, setup: Setup, caplog: pytest.LogCaptureFixture
+) -> None:
+    caplog.set_level("INFO", logger="video_analysis.modules.scheduling.execution.telemetry")
     await configure_ai(database)
     await accept(database, video_message())
 
@@ -104,6 +111,11 @@ async def test_video_result_is_reported_with_every_stage(database: Database, set
     assert completed["artifacts_until"] is not None
     assert not setup.workspace.source(job.id).exists()
     assert len(setup.workspace.frames(job.id)) == 3
+    timing = [record for record in caplog.records if getattr(record, "stage", None) == "recognize"]
+    assert {record.phase for record in timing} == {"claim", "input", "execute", "writeback"}
+    assert {record.job_id for record in timing} == {str(job.id)}
+    assert len({record.task_id for record in timing}) == 1
+    assert all(record.db_elapsed_ms >= 0 for record in timing if record.phase != "execute")
 
 
 async def test_summary_tags_come_from_the_supplied_video_tags(
@@ -298,12 +310,12 @@ async def test_workers_admit_new_videos_one_at_a_time(
     await configure_ai(database, capacity=1)
     await accept_videos(database, 4)
     setup.materials.gate.clear()
-    count = TaskRepository.preparing_videos
+    count = TaskRepository.admission_counts
     checks = 0
 
-    async def slow_count(repository: TaskRepository) -> int:
+    async def slow_count(repository: TaskRepository, *args, **kwargs) -> tuple[int, int]:
         nonlocal checks
-        result = await count(repository)
+        result = await count(repository, *args, **kwargs)
         await asyncio.sleep(0.1)  # 拉长计数到领取之间的窗口，让两个 Worker 的判断重叠
         checks += 1
         return result
@@ -312,11 +324,58 @@ async def test_workers_admit_new_videos_one_at_a_time(
         return checks >= 4
 
     # 额度 1 时只够备一个视频；两个 Worker 若同时看到 0，会各自开始一个。
-    monkeypatch.setattr(TaskRepository, "preparing_videos", slow_count)
+    monkeypatch.setattr(TaskRepository, "admission_counts", slow_count)
     async with setup.running(workers=2, admission_factor=1):
         await wait_until(checked_twice_each)
         async with database.transaction() as session:
             assert await JobRepository(session).processing_videos() == 1
+
+
+async def test_simultaneous_writebacks_share_the_latest_job_state(
+    database: Database, setup: Setup
+) -> None:
+    await configure_ai(database)
+    await accept(database, video_message())
+    lease = timedelta(minutes=1)
+    await setup.pipeline.run(await claim(database, TaskKind.FETCH, lease))
+    frames = await claim(database, TaskKind.EXTRACT_FRAMES, lease)
+    audio = await claim(database, TaskKind.EXTRACT_AUDIO, lease)
+
+    async with database.transaction() as session:
+        writer_pid = await session.scalar(text("SELECT pg_backend_pid()"))
+        task, job = await TaskRepository(session).lock_current_with_job(frames)
+        await setup.pipeline._advance(session, task, job, 3, None, utcnow())
+        await session.flush()
+
+        async def waiting_for_job() -> bool:
+            async with database.transaction() as observer:
+                return bool(
+                    await observer.scalar(
+                        text("""
+                    SELECT EXISTS (
+                        SELECT 1 FROM pg_stat_activity
+                        WHERE :writer_pid = ANY(pg_blocking_pids(pid))
+                    )
+                """),
+                        {"writer_pid": writer_pid},
+                    )
+                )
+
+        async with asyncio.TaskGroup() as group:
+            group.create_task(setup.pipeline._succeeded(audio, [], None, None))
+            await wait_until(waiting_for_job)
+            # 两条 SQL 已同时在飞；先提交抽帧任务，等待者应读取已更新的分析任务行。
+            await session.commit()
+
+    job = await load_job(database)
+    assert (job.frame_count, job.segment_count) == (3, 0)
+    async with database.transaction() as session:
+        successors = [
+            task
+            for task in await TaskRepository(session).of_job(job.id)
+            if task.kind == TaskKind.RECOGNIZE
+        ]
+    assert [task.status for task in successors] == [TaskStatus.READY]
 
 
 async def test_stale_execution_cannot_overwrite_a_retried_task(
@@ -526,3 +585,109 @@ async def test_files_are_removed_once_the_retention_period_ends(
         await wait_until(removed)
 
     assert (await load_job(database)).artifacts_until is None
+
+
+@pytest.mark.parametrize("recovery_wins", [True, False])
+async def test_expired_ai_lease_and_late_result_settle_consistently(
+    database: Database, setup: Setup, monkeypatch: pytest.MonkeyPatch, recovery_wins: bool
+) -> None:
+    await configure_ai(database)
+    await accept(database, summary_message("美妆"))
+    kind = TaskKind.SUMMARIZE
+    async with database.transaction() as session:
+        now = utcnow()
+        task = await TaskRepository(session).next_task([kind], now, listen_limit=2)
+        profile = await CallService(session).routed(kind)
+        assert task is not None and profile is not None
+        await TaskService(session).start(task, now, timedelta(0), "test-worker", profile)
+
+    async def state() -> tuple[TaskStatus, CallOutcome | None]:
+        async with database.transaction() as session:
+            [current] = await TaskRepository(session).of_job(task.job_id)
+            [call] = await CallRepository(session).of_job(task.job_id)
+        return current.status, call["outcome"]
+
+    batch = BatchJob.of(kind, profile, 1, summary_candidates={str(task.id): ["美妆"]})
+
+    async def complete() -> None:
+        await setup.pipeline.settle(task, profile, Answer(SummaryDecision()), batch=batch)
+
+    entered, release = asyncio.Event(), asyncio.Event()
+    method = "_record_failure" if recovery_wins else "_advance"
+    original = getattr(setup.pipeline, method)
+
+    async def pause(*args, **kwargs) -> None:
+        entered.set()
+        await release.wait()
+        await original(*args, **kwargs)
+
+    monkeypatch.setattr(setup.pipeline, method, pause)
+    recovery = setup.pipeline.recover_expired
+    winner = asyncio.create_task(recovery() if recovery_wins else complete())
+    loser = None
+    try:
+        await asyncio.wait_for(entered.wait(), timeout=5)
+        assert await state() == (TaskStatus.RUNNING, None)
+        if recovery_wins:
+            loser = asyncio.create_task(complete())
+        else:
+            await asyncio.wait_for(recovery(), timeout=5)
+            assert await state() == (TaskStatus.RUNNING, None)
+    finally:
+        release.set()
+        await asyncio.wait_for(winner, timeout=5)
+        if loser is not None:
+            await asyncio.wait_for(loser, timeout=5)
+
+    if recovery_wins:
+        assert await state() == (TaskStatus.NEEDS_REVIEW, CallOutcome.LOST)
+        assert (await load_job(database, "s-1")).status == JobStatus.NEEDS_REVIEW
+    else:
+        assert await state() == (TaskStatus.SUCCEEDED, CallOutcome.SUCCEEDED)
+        assert (await load_job(database, "s-1")).status == JobStatus.COMPLETED
+
+
+async def test_artifact_cleanup_retries_os_error_and_cleans_other_jobs(
+    database: Database,
+    setup: Setup,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    await accept_videos(database, 3)
+    blocked, available, absent = [await load_job(database, f"j-{index}") for index in range(3)]
+    now = utcnow()
+    async with database.transaction() as session:
+        for index, job in enumerate((blocked, available, absent)):
+            stored = await JobRepository(session).require(Job, job.id, lock=True)
+            stored.cancel(now)
+            stored.artifacts_until = now - timedelta(minutes=3 - index)
+            if job.id != absent.id:
+                (await setup.workspace.fresh(job.id, "frames") / "000.jpg").write_bytes(b"frame")
+
+    rmtree = shutil.rmtree
+    errors = []
+
+    def locked_rmtree(path, *args, **kwargs) -> None:
+        if path.name == str(blocked.id):
+            errors.append(path)
+            raise PermissionError("directory in use")
+        rmtree(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", locked_rmtree)
+        await setup.pipeline.discard_expired()
+
+    assert len(errors) == 1
+    assert "清理工作目录失败" in caplog.text
+    assert str(blocked.id) in caplog.text
+    assert "directory in use" in caplog.text
+    assert setup.workspace.frames(blocked.id)
+    assert (await load_job(database, "j-0")).artifacts_until == now - timedelta(minutes=3)
+    assert not setup.workspace.frames(available.id)
+    assert (await load_job(database, "j-1")).artifacts_until is None
+    assert (await load_job(database, "j-2")).artifacts_until is None
+
+    await setup.pipeline.discard_expired()
+
+    assert not setup.workspace.frames(blocked.id)
+    assert (await load_job(database, "j-0")).artifacts_until is None

@@ -134,6 +134,96 @@ TOPIC_PREFIXES = ("#", "＃")
 FACE_TAG = "人脸出镜"
 MULTIPLE_PEOPLE_TAG = "多人出镜"
 _PERSON_COUNT = re.compile(r"[1-9]\d*人出镜")
+_SPECIFIC_SALES_TAGS = {"带货": "直播带货", "拍卖": "竞价拍卖"}
+_PRESENCE_STATE_TAGS = frozenset({FACE_TAG, "仅肢体出镜", "无人出镜"})
+_ASCII_LETTER = re.compile(r"[A-Za-z]")
+_ALPHANUMERIC_TOKEN = re.compile(r"[0-9A-Za-z]+")
+# Match the frontend whitespace set, including NEL and BOM.
+_TAG_WHITESPACE = (
+    "\x09\x0a\x0b\x0c\x0d\x1c\x1d\x1e\x1f \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+_TAG_SPACE = re.compile(f"[{_TAG_WHITESPACE}]")
+_CJK_CHAR = re.compile(r"[\u3400-\u4dbf\u4e00-\u9fff\uf900-\ufaff\U00020000-\U000323af]")
+_CHINESE_COUNTS = "零〇一二两兩三四五六七八九十百千万萬亿億壹贰貳叁參肆伍陆陸柒捌玖拾佰仟廿卅卌"
+_COUNT_QUALIFIER = r"(?:\+|(?:及|或|及其)?以上|起)?"
+_PERSON_NUMBER = rf"(?:[0-9]+|[{_CHINESE_COUNTS}]+)"
+_SUMMARY_PERSON_COUNT = re.compile(
+    rf"(?:至少)?({_PERSON_NUMBER}|多)(?:[-~～–—至到]{_PERSON_NUMBER})?"
+    rf"{_COUNT_QUALIFIER}个?人{_COUNT_QUALIFIER}出镜"
+)
+_ADOPTED_LATIN = frozenset(
+    "XS XXS S M L XL XXL XXXL XXXXL XXXXXL AA EE FF GG HH "  # noqa: SIM905
+    "US UK EU JP CN CM MM ML KG KW MAH RPM W V A G K OZ LB PCS "
+    "LED LCD OLED RGB USB HDMI SD TF WIFI UV SPF PA PH DIY AI AR VR HD GPS NFC APP PC TV "
+    "CPU GPU SSD RAM ABS PVC PU TPU EVA PE PP PET PS BBQ ASMR KTV VIP IP COS JK DK LO OL "
+    "INS BB CC DD VC VE VA AHA BHA PDRN NMN DHA EPA".split()
+)
+_BRA_SIZE = re.compile(r"[0-9]+([A-H])\1?")
+_ADOPTED_ALPHANUMERIC = re.compile(
+    r"(?:[2-8]XL|3D|4K|5G|Y2K|Q10|B12|D3|K2|SPF[0-9]+|"
+    r"[0-9]+(?:CM|MM|ML|KG|KW|MAH|RPM|W|V|A|G|OZ|LB|PCS))"
+)
+
+
+def _has_untranslated_latin(body: str) -> bool:
+    if any(
+        not char.isascii() and char.isalpha() and unicodedata.name(char, "").startswith("LATIN ")
+        for char in body
+    ):
+        return True
+    if not _ASCII_LETTER.search(body):
+        return False
+    if not _CJK_CHAR.search(body):
+        token = body.upper()
+        return not (_BRA_SIZE.fullmatch(token) or _ADOPTED_ALPHANUMERIC.fullmatch(token))
+    for match in _ALPHANUMERIC_TOKEN.finditer(body):
+        token = match.group().upper()
+        if (
+            not _ASCII_LETTER.search(token)
+            or token in _ADOPTED_LATIN
+            or _BRA_SIZE.fullmatch(token)
+            or _ADOPTED_ALPHANUMERIC.fullmatch(token)
+        ):
+            continue
+        if len(token) != 1 or not (
+            _CJK_CHAR.fullmatch(body[match.start() - 1 : match.start()])
+            or _CJK_CHAR.fullmatch(body[match.end() : match.end() + 1])
+        ):
+            return True
+    return False
+
+
+def _normalize_typed_tag(tag: str) -> str:
+    tag = tag.strip(_TAG_WHITESPACE)
+    body = unicodedata.normalize("NFKC", tag).lstrip("#＃").strip(_TAG_WHITESPACE)
+    if not body or _has_untranslated_latin(body):
+        return ""
+    if not tag.startswith(TOPIC_PREFIXES) and (
+        match := _SUMMARY_PERSON_COUNT.fullmatch(_TAG_SPACE.sub("", body))
+    ):
+        count = match[1]
+        if count.lstrip("0零〇") not in {"", "1", "一", "壹"}:
+            return MULTIPLE_PEOPLE_TAG
+    return tag
+
+
+def _is_person_count(tag: str) -> bool:
+    return tag == MULTIPLE_PEOPLE_TAG or bool(_PERSON_COUNT.fullmatch(tag))
+
+
+def _is_protected_drop(drop_tag: str, keep_tag: str) -> bool:
+    """保护独立属性，以及模型试图用无效候选替代的有效标签。"""
+    dropped = drop_tag.strip()
+    if dropped in _SPECIFIC_SALES_TAGS:
+        return keep_tag.strip() != _SPECIFIC_SALES_TAGS[dropped]
+    return (
+        dropped in _SPECIFIC_SALES_TAGS.values()
+        or _is_person_count(_normalize_typed_tag(dropped))
+        or dropped in _PRESENCE_STATE_TAGS
+        or (not _normalize_typed_tag(keep_tag) and bool(_normalize_typed_tag(dropped)))
+    )
 
 
 class Appearance(BaseModel):
@@ -175,6 +265,24 @@ class PeopleInFrame(BaseModel):
     count_uncertain: bool = Field(
         default=False, description="仅当该帧明确可计数至少两人，但无法可靠数清全部人数时为 true"
     )
+
+    @field_validator("views", mode="before")
+    @classmethod
+    def decode_view_objects(cls, value: object) -> object:
+        if not isinstance(value, list):
+            return value
+        views = []
+        for item in value:
+            if isinstance(item, dict) and len(item) == 1:
+                key, evidence = next(iter(item.items()))
+                if key == "view" and isinstance(evidence, str) and evidence in PersonView:
+                    item = evidence
+                elif key in PersonView and (
+                    evidence is True or (type(evidence) is int and evidence == 1)
+                ):
+                    item = key
+            views.append(item)
+        return views
 
     def tags(self) -> list[str]:
         """出镜和人数标签：有清晰人脸时加“人脸出镜”，人数数不清时用“多人出镜”。"""
@@ -287,49 +395,66 @@ class SummaryDecision(BaseModel):
     """作者汇总只做减法：按编号删掉同义重复的候选和噪声话题，其余候选原样保留。"""
 
     redundant_drops: list[RedundantDrop] = Field(default_factory=list)
-    noise_topic_ids: list[int] = Field(default_factory=list, description="要删掉的噪声话题编号")
+    noise_topic_ids: list[int] = Field(
+        default_factory=list,
+        description="仅填原标签以 # 或 ＃ 开头的噪声话题编号。"
+        "严禁填写普通标签编号。没有话题时填空数组。",
+    )
 
     def apply(self, candidates: Sequence[str]) -> list[str]:
-        """按编号删减候选，并去掉与保留下来的标签同文的话题；编号不合规时报错。"""
-        dropped = {drop.drop_id for drop in self.redundant_drops} | set(self.noise_topic_ids)
+        """按编号删减候选，保护出镜属性、过滤无效外文及同文话题，并把带 # 标签放最后。"""
+        noise = set(self.noise_topic_ids)
+        dropped = {drop.drop_id for drop in self.redundant_drops}
         kept = {drop.keep_id for drop in self.redundant_drops}
-        if not all(0 <= index < len(candidates) for index in dropped | kept):
+        if not all(0 <= index < len(candidates) for index in dropped | kept | noise):
             raise ValueError("汇总结果的编号超出候选范围")
-        if dropped & kept:
-            raise ValueError("汇总结果删掉了用来保留的候选")
-        if not all(candidates[index].startswith(TOPIC_PREFIXES) for index in self.noise_topic_ids):
+        if not all(candidates[index].startswith(TOPIC_PREFIXES) for index in noise):
             raise ValueError("汇总结果把普通标签当作噪声话题")
-        remaining = [tag for index, tag in enumerate(candidates) if index not in dropped]
+        if kept & noise or any(drop.drop_id == drop.keep_id for drop in self.redundant_drops):
+            raise ValueError("汇总结果删掉了用来保留的候选")
+        effective_drops = [
+            drop
+            for drop in self.redundant_drops
+            if not _is_protected_drop(candidates[drop.drop_id], candidates[drop.keep_id])
+        ]
+        effective_dropped = {drop.drop_id for drop in effective_drops} | noise
+        effective_kept = {drop.keep_id for drop in effective_drops}
+        if effective_dropped & effective_kept:
+            raise ValueError("汇总结果删掉了用来保留的候选")
+        remaining = [
+            normalized
+            for index, tag in enumerate(candidates)
+            if index not in effective_dropped and (normalized := _normalize_typed_tag(tag))
+        ]
         labels = {tag.casefold() for tag in remaining if not tag.startswith(TOPIC_PREFIXES)}
-        result = []
-        topics = set()
+        plain: list[str] = []
+        topic_list: list[str] = []
+        seen_plain: set[str] = set()
+        seen_topics: set[str] = set()
         for tag in remaining:
             if tag.startswith(TOPIC_PREFIXES):
-                topic = tag[1:].casefold()
-                if topic in labels or topic in topics:
+                topic = tag[1:].strip().casefold()
+                if not topic or topic in labels or topic in seen_topics:
                     continue
-                topics.add(topic)
-            result.append(tag)
-        return result
+                seen_topics.add(topic)
+                topic_list.append(tag)
+            else:
+                if tag in seen_plain:
+                    continue
+                seen_plain.add(tag)
+                plain.append(tag)
+        return [*plain, *topic_list]
 
 
 def summary_candidates(video_tags: Sequence[Sequence[str]]) -> list[str]:
-    """各视频标签保序去重，作者话题放在最后；几条视频的多人人数不同时合成一个“多人出镜”。"""
-    unique = dict.fromkeys(tag.strip() for tags in video_tags for tag in tags)
-    labels = [tag for tag in unique if tag and not tag.startswith(TOPIC_PREFIXES)]
-    topics = [tag for tag in unique if tag.startswith(TOPIC_PREFIXES)]
-    counts = [
-        tag
-        for tag in labels
-        if tag == MULTIPLE_PEOPLE_TAG or (_PERSON_COUNT.fullmatch(tag) and tag != "1人出镜")
-    ]
-    if len(counts) > 1:
-        labels = [
-            MULTIPLE_PEOPLE_TAG if tag == counts[0] else tag
-            for tag in labels
-            if tag not in counts[1:]
-        ]
-    return [*labels, *topics]
+    """仅整理达人类型汇总候选，保留话题和普通标签各自的原始顺序。"""
+    unique = dict.fromkeys(
+        normalized
+        for tags in video_tags
+        for tag in tags
+        if (normalized := _normalize_typed_tag(tag))
+    )
+    return sorted(unique, key=lambda tag: tag.startswith(TOPIC_PREFIXES))
 
 
 def _derived(tag: str) -> bool:

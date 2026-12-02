@@ -19,7 +19,7 @@ async def broker(database_url, database):
     """处理器运行在 Dramatiq 自己的事件循环里，使用单独的连接池。"""
     broker = StubBroker()
     broker.add_middleware(AsyncIO())
-    actors_database = Database(database_url)
+    actors_database = Database(database_url, pool_size=5, max_overflow=10)
     declare_actors(broker, actors_database, QUEUE)
     worker = dramatiq.Worker(broker, worker_timeout=100)
     worker.start()

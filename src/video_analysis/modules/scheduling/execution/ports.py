@@ -52,6 +52,10 @@ class VideoMaterial:
     topics: list[str]
 
 
+class InvalidModelOutput(ValueError):
+    """The provider responded, but its output cannot be parsed or applied."""
+
+
 class Rejected(Exception):
     """模型接口拒绝了请求本身，如内容审核不通过、音频为空、参数无效；原样重发结果相同，不再重试。"""
 

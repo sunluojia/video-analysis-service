@@ -31,6 +31,7 @@ jobs = Table(
     Column("accepted_at", timestamp(), nullable=False),
     Column("finished_at", timestamp()),
     Column("artifacts_until", timestamp()),
+    Index("idx_opt_jobs_kind_status_inc_id", "kind", "status", postgresql_include=("id",)),
     Index(
         "ix_jobs_artifacts_until",
         "artifacts_until",

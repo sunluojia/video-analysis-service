@@ -3,18 +3,22 @@ from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
 from typing import Any
+from unittest.mock import AsyncMock
+from uuid import UUID
 
+import pytest
 from sqlalchemy import select
 
 from tests.factories import accept, configure_ai, emitted, events, load_job, summary_message
 from tests.modules.scheduling.execution.fakes import USAGE, Setup, wait_until
 from video_analysis.core.database.engine import Database
 from video_analysis.core.storage.workspace import Workspace
+from video_analysis.modules.ai.batch.repository import BatchJobRepository
 from video_analysis.modules.ai.batch.tables import ai_batch_jobs
 from video_analysis.modules.ai.call.models import BAILIAN_BATCH, AiProfile
 from video_analysis.modules.ai.call.tables import ai_calls
-from video_analysis.modules.analysis.job.models import JobStatus
-from video_analysis.modules.analysis.job.results import SummaryDecision
+from video_analysis.modules.analysis.job.models import JobStatus, SummaryInput
+from video_analysis.modules.analysis.job.results import RedundantDrop, SummaryDecision
 from video_analysis.modules.scheduling.execution.batch import BatchLimits, BatchRunner
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
@@ -31,6 +35,7 @@ class FakeBatchAi(BatchAi):
     def __init__(self, *, too_large: str = "超长") -> None:
         self.too_large = too_large
         self.submitted: list[list[str]] = []
+        self.request_candidates: dict[str, list[str]] = {}
         self.submit_error: Exception | None = None
         self.submitting = asyncio.Event()
         self.gate = asyncio.Event()
@@ -44,6 +49,9 @@ class FakeBatchAi(BatchAi):
         kind: TaskKind,
         material: VideoMaterial | Sequence[str],
     ) -> bytes | None:
+        if kind == TaskKind.SUMMARIZE:
+            assert not isinstance(material, VideoMaterial)
+            self.request_candidates[request_id] = list(material)
         return None if self.too_large in material else f"{request_id}\n".encode()
 
     async def submit(self, profile: AiProfile, requests: bytes) -> str:
@@ -121,6 +129,47 @@ async def test_requests_wait_for_a_full_batch_and_settle_like_realtime_answers(
     assert calls == [(True, "succeeded")] * 2
     assert (job["remote_id"], job["status"], job["request_count"]) == ("batch-1", "completed", 2)
     assert job["finished_at"] is not None
+
+
+async def test_batch_summary_settles_against_the_submitted_candidate_ids(
+    database: Database, workspace: Workspace, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    setup = Setup(database, workspace)
+    ai = FakeBatchAi()
+    await configure_ai(database, params={BAILIAN_BATCH: True})
+    await accept(database, summary_message("帽子", "帽饰", "穿搭", ai_batch_mode=True))
+    await runner(setup, ai, flush_after=timedelta(0))._pack()
+    [[request_id]] = ai.submitted
+    assert ai.request_candidates[request_id] == ["帽子", "帽饰", "穿搭"]
+
+    async with database.transaction() as session:
+        [job] = await BatchJobRepository(session).active()
+        assert job.submitted_candidates(UUID(request_id)) == ai.request_candidates[request_id]
+
+    # Simulate a filter upgrade and a new worker collecting the persisted request.
+    monkeypatch.setattr(SummaryInput, "candidates", lambda self: ["帽饰", "穿搭"])
+    ai.results = {
+        request_id: Answer(SummaryDecision(redundant_drops=[RedundantDrop(drop_id=0, keep_id=1)]))
+    }
+    await runner(setup, ai)._poll()
+
+    [event] = await events(database, job_id="s-1", type="job", status="completed")
+    assert event["result"]["tags"] == ["帽饰", "穿搭"]
+
+
+async def test_unchanged_poll_progress_skips_the_write(
+    database: Database, workspace: Workspace, monkeypatch
+) -> None:
+    await accept_summaries(database, "美妆")
+    batch = runner(Setup(database, workspace), FakeBatchAi(), flush_after=timedelta(0))
+    await batch._pack()
+    await batch._poll()
+
+    save = AsyncMock()
+    monkeypatch.setattr(BatchJobRepository, "set_progress", save)
+    await batch._poll()
+
+    save.assert_not_awaited()
 
 
 async def test_old_requests_are_flushed_and_oversized_ones_run_in_realtime(

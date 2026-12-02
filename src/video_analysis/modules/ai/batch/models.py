@@ -10,6 +10,7 @@ from video_analysis.modules.ai.call.models import AiProfile
 from video_analysis.modules.scheduling.task.models import TaskKind
 
 _PROFILE = TypeAdapter(AiProfile)
+_SUMMARY_CANDIDATES = "_summary_candidates"
 
 
 @dataclass
@@ -18,7 +19,7 @@ class BatchJob:
 
     task_kind: TaskKind
     profile_snapshot: dict[str, Any]
-    """领取时确定的调用配置，结算时照此记录模型和提示词版本。"""
+    """领取时确定的调用配置，以及按任务 ID 保存的汇总请求候选快照。"""
     request_count: int
     id: UUID = field(default_factory=uuid4)
     remote_id: str | None = None
@@ -32,12 +33,27 @@ class BatchJob:
     """各请求都已结算。"""
 
     @classmethod
-    def of(cls, kind: TaskKind, profile: AiProfile, request_count: int) -> Self:
-        return cls(kind, _PROFILE.dump_python(profile, mode="json"), request_count)
+    def of(
+        cls,
+        kind: TaskKind,
+        profile: AiProfile,
+        request_count: int,
+        *,
+        summary_candidates: dict[str, list[str]],
+    ) -> Self:
+        snapshot = _PROFILE.dump_python(profile, mode="json")
+        if kind == TaskKind.SUMMARIZE:
+            snapshot[_SUMMARY_CANDIDATES] = summary_candidates
+        return cls(kind, snapshot, request_count)
+
+    def submitted_candidates(self, task_id: UUID) -> list[str]:
+        return self.profile_snapshot[_SUMMARY_CANDIDATES][str(task_id)]
 
     @property
     def profile(self) -> AiProfile:
-        return _PROFILE.validate_python(self.profile_snapshot)
+        profile = self.profile_snapshot.copy()
+        profile.pop(_SUMMARY_CANDIDATES, None)
+        return _PROFILE.validate_python(profile)
 
 
 @dataclass

@@ -260,6 +260,40 @@ def test_people_schema_rejects_unsupported_views(view: str) -> None:
         PeopleInFrame.model_validate({"frame_index": 0, "views": [view]})
 
 
+def test_display_tags_keep_pure_english_tags_with_or_without_hash() -> None:
+    recognition = video(
+        tags=["#mellow", "mellow", "vlog", "ASMR", "Good morning!", "生活记录", "连体运动服S码"],
+        topic_translations=[
+            TopicTranslation(topic="#mellow", translation="mellow"),
+            TopicTranslation(topic="#mellowsleep", translation="Mellow Sleep"),
+            TopicTranslation(topic="#asmr", translation="ASMR"),
+            TopicTranslation(topic="#sleep", translation="Mellow睡眠"),
+            TopicTranslation(topic="#home", translation="家居"),
+        ],
+    )
+
+    assert recognition.published_topic_tags() == [
+        "#mellow",
+        "#Mellow Sleep",
+        "#ASMR",
+        "#Mellow睡眠",
+        "#家居",
+    ]
+    assert recognition.display_tags(SILENT) == [
+        "mellow",
+        "vlog",
+        "ASMR",
+        "Good morning!",
+        "生活记录",
+        "连体运动服S码",
+        "#mellow",
+        "#Mellow Sleep",
+        "#ASMR",
+        "#Mellow睡眠",
+        "#家居",
+    ]
+
+
 def test_summary_prompt_describes_a_delete_only_candidate_decision() -> None:
     prompt = BUILTIN_PROMPTS[TaskKind.SUMMARIZE]
     assert "从 0 开始编号的候选标签列表" in prompt

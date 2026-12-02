@@ -1,4 +1,6 @@
+from collections.abc import Collection
 from datetime import datetime
+from uuid import UUID
 
 from sqlalchemy import func, select
 
@@ -47,14 +49,17 @@ class JobRepository(Repository):
         )
         return await self._session.scalar(stmt)
 
-    async def artifacts_expired(self, now: datetime) -> list[Job]:
+    async def next_expired_artifact_job(
+        self, now: datetime, *, exclude: Collection[UUID]
+    ) -> Job | None:
         stmt = (
             select(Job)
-            .where(jobs.c.artifacts_until < now)
-            .limit(100)
+            .where(jobs.c.artifacts_until < now, jobs.c.id.not_in(exclude))
+            .order_by(jobs.c.artifacts_until, jobs.c.id)
+            .limit(1)
             .with_for_update(skip_locked=True)
         )
-        return list(await self._session.scalars(stmt))
+        return await self._session.scalar(stmt)
 
     async def status_counts(self) -> dict[JobKind, dict[JobStatus, int]]:
         stmt = select(jobs.c.kind, jobs.c.status, func.count()).group_by(jobs.c.kind, jobs.c.status)

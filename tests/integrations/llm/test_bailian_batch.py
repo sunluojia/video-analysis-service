@@ -11,7 +11,12 @@ from video_analysis.integrations.llm import bailian_batch
 from video_analysis.integrations.llm.bailian_batch import BailianBatch
 from video_analysis.modules.ai.call.models import BAILIAN_BATCH, AiProfile, Usage
 from video_analysis.modules.analysis.job.results import Listening, Recognition, SummaryDecision
-from video_analysis.modules.scheduling.execution.ports import Answer, Rejected, VideoMaterial
+from video_analysis.modules.scheduling.execution.ports import (
+    Answer,
+    InvalidModelOutput,
+    Rejected,
+    VideoMaterial,
+)
 from video_analysis.modules.scheduling.task.models import TaskKind
 
 PROFILE = AiProfile(
@@ -72,7 +77,10 @@ async def test_summary_request_numbers_the_candidates() -> None:
     line = await BailianBatch().request("task-2", PROFILE, TaskKind.SUMMARIZE, ["美妆", "#穿搭"])
 
     body = row(line or b"")["body"]
-    assert body["messages"][1] == {"role": "user", "content": "0: 美妆\n1: #穿搭"}
+    assert body["messages"][1] == {
+        "role": "user",
+        "content": "0: 美妆\n1: #穿搭\n\nnoise_topic_ids 可用编号（仅限这些）：[1]",
+    }
     assert body["tools"][0]["function"]["name"] == "SummaryDecision"
 
 
@@ -111,8 +119,8 @@ def test_answers_are_parsed_like_realtime_ones() -> None:
         (failed(429, "Throttling"), RuntimeError),
         (failed(500, "InternalError"), RuntimeError),
         (failed(None), RuntimeError),
-        (succeeded("不是 JSON"), RuntimeError),
-        ({"custom_id": "task-1", "response": {"status_code": 200, "body": {}}}, RuntimeError),
+        (succeeded("不是 JSON"), InvalidModelOutput),
+        ({"custom_id": "task-1", "response": {"status_code": 200, "body": {}}}, InvalidModelOutput),
     ],
 )
 def test_failed_requests_say_whether_a_retry_can_help(

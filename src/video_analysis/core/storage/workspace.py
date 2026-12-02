@@ -5,9 +5,12 @@
 """
 
 import asyncio
+import logging
 import shutil
 from pathlib import Path
 from uuid import UUID
+
+log = logging.getLogger(__name__)
 
 
 class Workspace:
@@ -57,8 +60,9 @@ class Workspace:
     async def discard_source(self, key: UUID) -> None:
         await asyncio.to_thread(self.source(key).unlink, missing_ok=True)
 
-    async def discard(self, key: UUID) -> None:
-        await asyncio.to_thread(_remove, self._root / str(key))
+    async def discard(self, key: UUID) -> bool:
+        """工作目录已删除或不存在时返回 True；删除失败会记录路径和异常。"""
+        return await asyncio.to_thread(_discard, self._root / str(key))
 
     def free_bytes(self) -> int:
         self._root.mkdir(parents=True, exist_ok=True)
@@ -73,3 +77,14 @@ def _move(source: Path, target: Path) -> None:
 
 def _remove(path: Path) -> None:
     shutil.rmtree(path, ignore_errors=True)
+
+
+def _discard(path: Path) -> bool:
+    try:
+        shutil.rmtree(path)
+    except OSError as error:
+        if isinstance(error, FileNotFoundError) and error.filename == str(path):
+            return True
+        log.warning("清理工作目录失败 path=%s", path, exc_info=True)
+        return False
+    return True

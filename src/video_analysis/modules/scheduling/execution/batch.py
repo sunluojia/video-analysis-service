@@ -6,10 +6,11 @@
 
 import asyncio
 import logging
-from collections.abc import Collection
+from collections.abc import Collection, Mapping
 from contextlib import suppress
 from dataclasses import dataclass
 from datetime import datetime, timedelta
+from time import perf_counter
 from uuid import UUID
 
 from video_analysis.core.common.clock import utcnow
@@ -20,7 +21,8 @@ from video_analysis.modules.ai.call.models import BAILIAN_BATCH, AiProfile
 from video_analysis.modules.ai.call.service import CallService
 from video_analysis.modules.scheduling.execution.pipeline import Pipeline, WorkerLost, describe
 from video_analysis.modules.scheduling.execution.ports import Answer, BatchAi, Rejected
-from video_analysis.modules.scheduling.task.models import BATCH_KINDS, Task, TaskKind
+from video_analysis.modules.scheduling.execution.telemetry import task_timing
+from video_analysis.modules.scheduling.task.models import BATCH_KINDS, TaskKind
 from video_analysis.modules.scheduling.task.repository import TaskRepository
 from video_analysis.modules.scheduling.task.service import TaskService
 
@@ -93,10 +95,10 @@ class BatchRunner:
         except Exception as error:
             log.warning("查询百炼 Batch %s 失败：%s", job.remote_id, describe(error))
         else:
-            async with self._database.transaction() as session:
-                saved = await BatchJobRepository(session).require(BatchJob, job.id)
-                saved.status = progress.status
-                saved.completed_count, saved.failed_count = progress.completed, progress.failed
+            counters = (progress.status, progress.completed, progress.failed)
+            if counters != (job.status, job.completed_count, job.failed_count):
+                async with self._database.transaction() as session:
+                    await BatchJobRepository(session).set_progress(job.id, *counters)
             if progress.results is not None:
                 missing = RuntimeError(
                     f"百炼 Batch 已结束（{progress.status}），没有这条请求的结果"
@@ -111,24 +113,28 @@ class BatchRunner:
     ) -> None:
         """逐条保存结果；领取后租约已变的任务（被回收、补跑、取消或重新分析）不再保存。"""
         async with self._database.transaction() as session:
-            items = await BatchJobRepository(session).items(job.id)
+            tasks = await BatchJobRepository(session).current_tasks(job.id)
         profile = job.profile
-        for item in items:
-            async with self._database.transaction() as session:
-                task = await TaskRepository(session).get(Task, item.task_id)
-            if task is not None and task.lease_id == item.lease_id:
-                await self._pipeline.settle(task, profile, results.get(str(task.id), missing))
+        for task in tasks:
+            await self._pipeline.settle(
+                task,
+                profile,
+                results.get(str(task.id), missing),
+                batch=job,
+            )
         async with self._database.transaction() as session:
-            saved = await BatchJobRepository(session).require(BatchJob, job.id)
-            saved.finished_at = utcnow()
+            await BatchJobRepository(session).finish(job.id, utcnow())
 
     async def _pack(self) -> None:
         async with self._database.transaction() as session:
-            active = len(await BatchJobRepository(session).active())
-            routes = [(kind, await CallService(session).routed(kind)) for kind in BATCH_KINDS]
-        for kind, profile in routes:
+            active = await BatchJobRepository(session).active_count()
             if active >= self._limits.max_active or self._stop.is_set():
                 return
+            profiles = await CallService(session).routed_many(BATCH_KINDS)
+        for kind in BATCH_KINDS:
+            if active >= self._limits.max_active or self._stop.is_set():
+                return
+            profile = profiles.get(kind)
             if profile and profile.params.get(BAILIAN_BATCH) and await self._submit(kind, profile):
                 active += 1
 
@@ -144,6 +150,7 @@ class BatchRunner:
             return False
 
         lines: dict[UUID, bytes] = {}
+        summary_candidates: dict[UUID, list[str]] = {}
         unpackable = []
         size = 0
         for task in ready:
@@ -159,9 +166,13 @@ class BatchRunner:
                 break
             else:
                 lines[task.id] = line
+                if isinstance(material, list):
+                    summary_candidates[task.id] = material
                 size += len(line)
 
-        claimed = await self._claim(kind, profile, now, lines.keys(), unpackable)
+        claimed = await self._claim(
+            kind, profile, now, lines.keys(), unpackable, summary_candidates
+        )
         if claimed is None:
             return False
         job, task_ids = claimed
@@ -172,8 +183,7 @@ class BatchRunner:
             await self._settle(job, {}, error)
             return True
         async with self._database.transaction() as session:
-            saved = await BatchJobRepository(session).require(BatchJob, job.id)
-            saved.remote_id = remote_id
+            await BatchJobRepository(session).set_remote_id(job.id, remote_id)
         log.info("已提交百炼 Batch %s（%s，%d 条）", remote_id, kind, len(task_ids))
         return True
 
@@ -184,19 +194,28 @@ class BatchRunner:
         now: datetime,
         task_ids: Collection[UUID],
         unpackable: Collection[UUID],
+        summary_candidates: Mapping[UUID, list[str]],
     ) -> tuple[BatchJob, list[UUID]] | None:
         """领取打好包的任务并登记百炼任务；读素材期间路由变了就放弃这次打包。"""
+        started = perf_counter()
         async with self._database.transaction() as session:
             tasks = TaskRepository(session)
             await tasks.fall_back(unpackable)
             claimed = await tasks.claim_batch(kind, now, task_ids)
             if not claimed or await CallService(session).routed(kind) != profile:
                 return None
-            job = BatchJob.of(kind, profile, len(claimed))
+            candidates = (
+                {str(task.id): summary_candidates[task.id] for task in claimed}
+                if kind == TaskKind.SUMMARIZE
+                else {}
+            )
+            job = BatchJob.of(kind, profile, len(claimed), summary_candidates=candidates)
             repository = BatchJobRepository(session)
             repository.add(job)
             starting = TaskService(session)
             for task in claimed:
                 await starting.start(task, now, LEASE, self._worker_id, profile, ai_batch=True)
                 repository.add(BatchItem(task.lease_id, job.id, task.id))
+        for task in claimed:
+            task_timing(task, "batch_claim", started, database=True)
         return job, [task.id for task in claimed]

@@ -37,7 +37,11 @@ VERSION = version("video-analysis-service")
 
 def create_app(settings: ApiSettings) -> FastAPI:
     token = settings.service_token.get_secret_value()
-    database = Database(settings.database_url)
+    database = Database(
+        settings.database_url,
+        pool_size=settings.database_pool_size,
+        max_overflow=settings.database_max_overflow,
+    )
     scheduler = SchedulerClient(settings.scheduler_url, token)
 
     @asynccontextmanager

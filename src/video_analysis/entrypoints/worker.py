@@ -30,7 +30,11 @@ GB = 1024**3
 async def run(settings: WorkerSettings) -> None:
     loop = asyncio.get_running_loop()
     loop.set_default_executor(ThreadPoolExecutor(settings.thread_pool_size))
-    database = Database(settings.database_url)
+    database = Database(
+        settings.database_url,
+        pool_size=settings.worker_database_pool_size,
+        max_overflow=settings.database_max_overflow,
+    )
     workspace = Workspace(settings.work_root, settings.material_dir)
     scheduler = SchedulerClient(settings.scheduler_url, settings.service_token.get_secret_value())
     media_timeout = timedelta(seconds=settings.media_timeout_seconds)
@@ -42,7 +46,11 @@ async def run(settings: WorkerSettings) -> None:
             frame_count=settings.frame_count, segment_seconds=settings.audio_segment_seconds
         ),
         LangChainAi(),
-        RetryPolicy(settings.max_attempts, timedelta(seconds=settings.retry_delay_seconds)),
+        RetryPolicy(
+            settings.max_attempts,
+            timedelta(seconds=settings.retry_delay_seconds),
+            timedelta(seconds=settings.parse_retry_delay_seconds),
+        ),
         media_timeout,
         timedelta(hours=settings.artifact_retention_hours),
         timedelta(hours=settings.failed_artifact_retention_hours),
@@ -56,6 +64,7 @@ async def run(settings: WorkerSettings) -> None:
         listen_per_video=settings.listen_per_video,
         media_timeout=media_timeout,
         poll_interval=settings.poll_interval_seconds,
+        cleanup_interval=settings.cleanup_interval_seconds,
     )
     worker = Worker(database, pipeline, workspace, limits, settings.worker_id)
     batch = BatchRunner(

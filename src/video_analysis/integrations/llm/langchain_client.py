@@ -31,11 +31,17 @@ from video_analysis.modules.ai.call.models import (
     Usage,
 )
 from video_analysis.modules.analysis.job.results import (
+    TOPIC_PREFIXES,
     Listening,
     Recognition,
     SummaryDecision,
 )
-from video_analysis.modules.scheduling.execution.ports import Answer, Rejected, VideoMaterial
+from video_analysis.modules.scheduling.execution.ports import (
+    Answer,
+    InvalidModelOutput,
+    Rejected,
+    VideoMaterial,
+)
 
 RETRYABLE_STATUS = frozenset({408, 409, 429})
 """与 OpenAI SDK 的重试判断一致：请求超时、冲突、限流和 5xx 重发可能成功，其余 4xx 重发结果相同。"""
@@ -121,9 +127,41 @@ class LangChainAi:
                 usage.input_tokens,
                 usage.cached_tokens,
             )
-        if error := answer["parsing_error"]:
-            raise error
-        return Answer(schema.model_validate(answer["parsed"]), usage)
+        parsed = answer["parsed"]
+        try:
+            if (error := answer["parsing_error"]) is not None:
+                raise error
+            if parsed is None:
+                raise InvalidModelOutput("模型未返回结构化内容")
+            return Answer(schema.model_validate(parsed), usage)
+        except Exception as error:
+            metadata = raw.response_metadata if isinstance(raw, AIMessage) else {}
+            reason = metadata.get("finish_reason") or metadata.get("stop_reason")
+            if reason not in (
+                None,
+                "stop",
+                "length",
+                "tool_calls",
+                "function_call",
+                "content_filter",
+                "end_turn",
+                "tool_use",
+                "max_tokens",
+            ):
+                reason = "other"
+            error_type = type(error).__name__
+            log.warning(
+                "llm_structured_output_failed schema=%s parsed_none=%s tool_calls=%d "
+                "invalid_tool_calls=%d finish_reason=%s response_metadata_present=%s error_type=%s",
+                schema.__name__,
+                parsed is None,
+                len(raw.tool_calls) if isinstance(raw, AIMessage) else 0,
+                len(raw.invalid_tool_calls) if isinstance(raw, AIMessage) else 0,
+                reason,
+                bool(metadata),
+                error_type,
+            )
+            raise InvalidModelOutput(f"模型结构化结果无法解析：{error_type}") from error
 
     def _model(self, profile: AiProfile) -> BaseChatModel:
         options: dict[str, Any] = profile.model_params
@@ -183,7 +221,9 @@ def recognition_text(material: VideoMaterial) -> str:
 
 def summary_text(candidates: Sequence[str]) -> str:
     """作者汇总的候选标签，模型按编号决定删减。"""
-    return "\n".join(f"{index}: {tag}" for index, tag in enumerate(candidates))
+    rows = [f"{index}: {tag}" for index, tag in enumerate(candidates)]
+    topic_ids = [index for index, tag in enumerate(candidates) if tag.startswith(TOPIC_PREFIXES)]
+    return "\n".join([*rows, "", f"noise_topic_ids 可用编号（仅限这些）：{topic_ids}"])
 
 
 async def read_frames(material: VideoMaterial) -> list[str]:

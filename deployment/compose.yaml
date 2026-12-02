@@ -70,6 +70,7 @@ services:
   worker:
     <<: *app
     command: video-analysis-worker
+    # 高并发部署仅在 worker 的 environment 中增加 VA_DATABASE_POOL_SIZE / VA_DATABASE_MAX_OVERFLOW。
     # 停止时等已发出的 AI 请求完成，要比模型超时（默认 240 秒）长，否则请求被强行中断，只能转人工核查。
     stop_grace_period: 5m
     depends_on:

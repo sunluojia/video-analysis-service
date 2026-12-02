@@ -10,4 +10,9 @@ from video_analysis.integrations.mq.consumer import declare_actors
 
 settings = Settings()
 broker = create_broker(settings)
-declare_actors(broker, Database(settings.database_url), settings.task_queue)
+database = Database(
+    settings.database_url,
+    pool_size=settings.database_pool_size,
+    max_overflow=settings.database_max_overflow,
+)
+declare_actors(broker, database, settings.task_queue)

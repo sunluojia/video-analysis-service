@@ -14,6 +14,9 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_prefix="VA_", env_file=".env", extra="ignore")
 
     database_url: str = "postgresql+asyncpg://video:video@localhost:5432/video_analysis"
+    database_pool_size: int = Field(default=5, gt=0)
+    """每个进程自己的基础池大小；增大 Worker 池时可单独设置 Worker 的配置。"""
+    database_max_overflow: int = Field(default=10, ge=0)
     redis_url: str = "redis://localhost:6379/0"
     queue_namespace: str = "dramatiq"
     """与调度中心使用同一个 Redis 和命名空间。"""
@@ -55,10 +58,12 @@ class WorkerSettings(ServiceSettings):
     media_timeout_seconds: float = 300
     frame_count: int = 6
     audio_segment_seconds: int = 60
-    thread_pool_size: int = 4
+    thread_pool_size: int = Field(default=4, gt=0)
+    cleanup_interval_seconds: float = Field(default=5, gt=0, allow_inf_nan=False)
     poll_interval_seconds: float = 1
     max_attempts: int = 3
     retry_delay_seconds: float = 30
+    parse_retry_delay_seconds: float = 4
     ai_batch_max_items: int = 300
     """一个百炼 Batch 文件最多装的请求数，装满即提交。"""
     ai_batch_max_bytes: int = 80_000_000
@@ -68,6 +73,11 @@ class WorkerSettings(ServiceSettings):
     ai_batch_poll_seconds: float = 25
     ai_batch_max_active: int = 20
     """所有 Worker 合计在途的百炼 Batch 任务上限。"""
+
+    @property
+    def worker_database_pool_size(self) -> int:
+        """为调度、清理、Batch 和事件投递留出额外连接。"""
+        return max(self.database_pool_size, self.thread_pool_size + 6)
 
 
 class ApiSettings(ServiceSettings):

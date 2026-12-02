@@ -35,7 +35,8 @@ async def test_status_lists_unfinished_bailian_batches(client, database):
         prompt_id=None,
         prompt_version=None,
     )
-    job = BatchJob.of(TaskKind.SUMMARIZE, profile, 2)
+    candidates = {str(uuid4()): ["家居"], str(uuid4()): ["穿搭"]}
+    job = BatchJob.of(TaskKind.SUMMARIZE, profile, 2, summary_candidates=candidates)
     job.remote_id, job.status = "batch-1", "in_progress"
     async with database.transaction() as session:
         BatchJobRepository(session).add(job)

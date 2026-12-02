@@ -31,6 +31,7 @@ tasks = Table(
     Column("ai_batch_fallback", Boolean, nullable=False, server_default=false()),
     Index("ix_tasks_ready", "kind", "run_after", postgresql_where=text("status = 'ready'")),
     Index("ix_tasks_running", "lease_expires_at", postgresql_where=text("status = 'running'")),
+    Index("idx_opt_tasks_job_kind_status", "job_id", "kind", "status"),
 )
 
 mapper_registry.map_imperatively(Task, tasks)

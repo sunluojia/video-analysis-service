@@ -17,6 +17,7 @@ from video_analysis.modules.ai.call.models import BAILIAN_EXPLICIT_CACHE, AiProf
 from video_analysis.modules.analysis.job.results import Listening, SummaryDecision
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
+    InvalidModelOutput,
     Rejected,
     VideoMaterial,
 )
@@ -47,7 +48,10 @@ async def test_summary_sends_numbered_candidates_and_reads_the_decision(
         message = payload["messages"][-1]
         assert message["role"] == "user"
         [block] = message["content"]
-        assert (block["type"], block["text"]) == ("text", "0: 动物出镜\n1: #推荐")
+        assert (block["type"], block["text"]) == (
+            "text",
+            "0: 动物出镜\n1: #推荐\n\nnoise_topic_ids 可用编号（仅限这些）：[1]",
+        )
         tool = payload["tools"][0]["function"]
         assert tool["name"] == "SummaryDecision"
         assert set(tool["parameters"]["properties"]) == {"redundant_drops", "noise_topic_ids"}
@@ -269,3 +273,47 @@ async def test_only_requests_the_model_refuses_are_rejected(
         monkeypatch.setattr(client, "_model", lambda _: model)
         with pytest.raises(error, match="The audio is empty"):
             await client.listen(profile, audio)
+
+
+@pytest.mark.parametrize("arguments", [None, '{"noise_topic_ids":["secret-output"]}'])
+async def test_schema_failure_logs_only_safe_metadata(
+    arguments: str | None, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    profile = listen_profile("http://test/v1")
+    message: dict[str, Any] = {"role": "assistant", "content": "secret-output"}
+    if arguments is not None:
+        message["tool_calls"] = [
+            {
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "SummaryDecision", "arguments": arguments},
+            }
+        ]
+
+    def respond(_: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "id": "chatcmpl-test",
+                "choices": [{"index": 0, "finish_reason": "stop", "message": message}],
+            },
+        )
+
+    client = LangChainAi()
+    async with httpx.AsyncClient(transport=httpx.MockTransport(respond)) as http_client:
+        model = ChatOpenAI(
+            model=profile.model,
+            api_key=SecretStr("test-key"),
+            base_url=profile.base_url,
+            http_async_client=http_client,
+        )
+        monkeypatch.setattr(client, "_model", lambda _: model)
+        with pytest.raises(InvalidModelOutput) as raised:
+            await client.summarize(profile, ["动物出镜"])
+
+    assert "llm_structured_output_failed" in caplog.text
+    assert f"tool_calls={int(arguments is not None)}" in caplog.text
+    assert "parsed_none=True" in caplog.text
+    assert "finish_reason=stop" in caplog.text
+    assert "error_type=" in caplog.text
+    assert "secret-output" not in caplog.text + str(raised.value)

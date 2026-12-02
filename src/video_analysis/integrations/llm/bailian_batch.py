@@ -23,6 +23,7 @@ from video_analysis.modules.analysis.job.results import Recognition, SummaryDeci
 from video_analysis.modules.scheduling.execution.ports import (
     Answer,
     BatchProgress,
+    InvalidModelOutput,
     Rejected,
     VideoMaterial,
 )
@@ -138,7 +139,7 @@ def _answer(schema: type[BaseModel], row: dict[str, Any]) -> Answer[Any] | Excep
         arguments = body["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"]
         value = schema.model_validate_json(arguments)
     except (KeyError, IndexError, TypeError, ValidationError) as error:
-        return RuntimeError(f"百炼 Batch 返回的结果无法解析：{error}")
+        return InvalidModelOutput(f"百炼 Batch 返回的结果无法解析：{type(error).__name__}")
     if not (usage := body.get("usage")):
         return Answer(value)
     cached = (usage.get("prompt_tokens_details") or {}).get("cached_tokens")
