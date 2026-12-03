@@ -249,6 +249,10 @@ def test_recognition_prompt_and_schema_use_the_same_people_evidence() -> None:
     assert "成人背影和无清晰人脸的躯干不计数" in prompt
     assert "小孩身形或背影用 child_body" in prompt
     assert '"views": []' in prompt
+    assert "不从外观、声音或服装推断人物的性别身份" not in prompt
+    assert "至少两类独立线索" not in prompt
+    assert "性别标签" in prompt
+    assert "一套人物基础属性" in prompt
     schema = Recognition.model_json_schema()
     assert "people" in schema["required"]
     assert schema["$defs"]["PersonView"]["enum"] == [view.value for view in PersonView]
@@ -299,3 +303,6 @@ def test_summary_prompt_describes_a_delete_only_candidate_decision() -> None:
     assert "从 0 开始编号的候选标签列表" in prompt
     assert "只做减法，只引用输入编号" in prompt
     assert '"redundant_drops": [], "noise_topic_ids": []' in prompt
+    assert "严禁把具体商品归并到大类" in prompt
+    assert "只有表达同一个具体商品的前后修饰变体才归并" in prompt
+    assert "爽肤水" in prompt and "身体乳" in prompt
